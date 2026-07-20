@@ -73,3 +73,6 @@ demo_run/
 
 # Publication: private — AWS sponsorship application narrative (do NOT publish)
 publish/aws-open-data/application.md
+
+# Scratch query/hit dumps from interactive debugging
+hits*.tsv
