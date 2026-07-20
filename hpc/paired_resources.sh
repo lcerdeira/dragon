@@ -5,6 +5,11 @@
 #SBATCH --time=48:00:00
 #SBATCH --output=%x_%j.log
 set -euo pipefail
+# SLURM copies the batch script into its spool dir, so BASH_SOURCE does not
+# point at the submission directory; resolve the helper explicitly.
+_LIBDIR="${SLURM_SUBMIT_DIR:-$(dirname "${BASH_SOURCE[0]}")}"
+[[ -f "$_LIBDIR/lib_measure.sh" ]] || _LIBDIR="${HOME}/dragon_work"
+source "$_LIBDIR/lib_measure.sh"
 
 # Paired resource benchmark: Dragon vs LexicMap built over the SAME genome
 # sets, on the same node, with the same query workload and replicated timing.
@@ -40,16 +45,14 @@ mkdir -p "$OUT"; cd "$OUT"
 TSV="$OUT/paired_resources.tsv"
 echo -e "set\tn_genomes\ttool\tphase\trep\twall_s\tpeak_rss_kb\tbytes" > "$TSV"
 
-# /usr/bin/time -v gives both wall and peak RSS; parse both from one run.
+# GNU time is unavailable on this cluster; lib_measure.sh polls VmHWM instead.
 run() {  # run <set> <n> <tool> <phase> <rep> -- <cmd...>
   local set=$1 n=$2 tool=$3 phase=$4 rep=$5; shift 6
   local tf; tf=$(mktemp)
-  /usr/bin/time -v -o "$tf" "$@" >/dev/null 2>&1 || true
+  measure "$tf" -- "$@" >/dev/null 2>&1 || true
   local w r
-  w=$(awk -F': ' '/Elapsed \(wall clock\)/{print $2}' "$tf" \
-      | awk -F: '{if(NF==3)print $1*3600+$2*60+$3; else print $1*60+$2}')
-  r=$(awk -F': ' '/Maximum resident set size/{print $2}' "$tf")
-  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t\n" "$set" "$n" "$tool" "$phase" "$rep" "$w" "$r" >> "$TSV"
+  IFS=$'\t' read -r w r < "$tf"
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t\n" "$set" "$n" "$tool" "$phase" "$rep" "${w:-}" "${r:-}" >> "$TSV"
   rm -f "$tf"
 }
 

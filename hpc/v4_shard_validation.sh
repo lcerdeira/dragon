@@ -5,6 +5,11 @@
 #SBATCH --time=12:00:00
 #SBATCH --output=%x_%j.log
 set -euo pipefail
+# SLURM copies the batch script into its spool dir, so BASH_SOURCE does not
+# point at the submission directory; resolve the helper explicitly.
+_LIBDIR="${SLURM_SUBMIT_DIR:-$(dirname "${BASH_SOURCE[0]}")}"
+[[ -f "$_LIBDIR/lib_measure.sh" ]] || _LIBDIR="${HOME}/dragon_work"
+source "$_LIBDIR/lib_measure.sh"
 
 # Measure, on ONE real S. aureus shard, what the v4 path encoding actually buys
 # — on local disk and inside a Zarr store — and prove search output is
@@ -73,7 +78,7 @@ fi
 # ---------------------------------------------------------------------------
 echo; echo "=== 2. v2 -> v4 conversion ==="
 cp "$SRC_IDX/paths.bin" "$IDX_V4/paths.bin"
-/usr/bin/time -v "$BIN/migrate_paths_v4" "$IDX_V4" 2>&1 | tee "$OUT/migrate.log"
+measure_log "v2->v4 migration" "$BIN/migrate_paths_v4" "$IDX_V4" 2>&1 | tee "$OUT/migrate.log"
 rm -f "$IDX_V4/paths.bin.pre-v4.bak"      # reclaim the migration backup
 
 P2=$(stat -c%s "$SRC_IDX/paths.bin")
@@ -92,7 +97,7 @@ echo; echo "=== 3. Zarr export ==="
 for V in v2 v4; do
   SRC=$([[ $V == v2 ]] && echo "$SRC_IDX" || echo "$IDX_V4")
   rm -rf "$OUT/zarr_$V"
-  /usr/bin/time -v "$BIN/dragon" export-zarr -i "$SRC" -o "$OUT/zarr_$V" \
+  measure_log "export-zarr $V" "$BIN/dragon" export-zarr -i "$SRC" -o "$OUT/zarr_$V" \
     > "$OUT/export_$V.log" 2>&1
   echo "$V store:  $(du -sb "$OUT/zarr_$V"        | cut -f1) B total, \
 $(du -sb "$OUT/zarr_$V/paths" | cut -f1) B in /paths"
@@ -122,8 +127,8 @@ for V in v2 v4; do
 done
 # search-zarr takes a smaller flag set than the binary path
 for V in v2 v4; do
-  /usr/bin/time -v "$BIN/dragon" search-zarr --zarr "$OUT/zarr_$V" --query "$QUERY" \
-    --format blast6 > "$OUT/zarr_$V.b6" 2> "$OUT/zarr_$V.time"
+  measure "$OUT/zarr_$V.time" -- "$BIN/dragon" search-zarr --zarr "$OUT/zarr_$V" \
+    --query "$QUERY" --format blast6 > "$OUT/zarr_$V.b6" 2>/dev/null
 done
 
 status=0
@@ -140,7 +145,7 @@ echo; echo "=== align-once collapse (v4) ==="
 grep -o '[0-9]* genome alignments collapsed to [0-9]* distinct WFA calls' "$OUT/ao_v4.log" | tail -3 || true
 
 echo; echo "=== peak RSS ==="
-grep -H "Maximum resident set size" "$OUT"/*.time "$OUT/migrate.log" 2>/dev/null || true
+for t in "$OUT"/*.time; do [[ -f "$t" ]] && awk -v f="$(basename "$t" .time)" -F'\t' '{printf "  %-14s %7.1f s  peak %.2f GB\n", f, $1, $2/1048576}' "$t"; done
 
 echo; echo "=== DONE (exit $status) ==="
 exit $status
