@@ -66,6 +66,10 @@ pub fn containment_rank(
     max_seed_freq: usize,
     kmer_cache: Option<&KmerCache>,
     cross_species: bool,
+    // Soft cap on the greedy candidate set. `None` uses the default; pass a
+    // large value (or the collection size) when every carrier must be
+    // considered — see the note at the cap itself.
+    candidate_target: Option<u64>,
 ) -> Vec<ContainmentHit> {
     if query.len() < kmer_size {
         return Vec::new();
@@ -296,7 +300,18 @@ pub fn containment_rank(
     // coverage. 8000 captures all carriers of a per-species panel gene with
     // margin while staying bounded (the AND with each unitig's colours keeps
     // per-k-mer work proportional to this, not to the whole collection).
-    const CANDIDATE_TARGET: u64 = 8000;
+    //
+    // ⚠️ This cap loses carriers BIASED BY GENOTYPE at population scale. The
+    // greedy set fills from the most-specific unitigs; for a core gene in a
+    // collection larger than the cap it fills with wild-type carriers, and
+    // genomes carrying a *variant* unitig at the locus are never added. On
+    // 12,845 S. Typhi genomes this dropped the parC marker for 801 of the 818
+    // genomes carrying parC S80I (98%) — i.e. it preferentially discarded
+    // exactly the resistant genomes. Callers that must see every carrier
+    // (typing/surveillance) should pass a target at least as large as the
+    // collection.
+    const DEFAULT_CANDIDATE_TARGET: u64 = 8000;
+    let candidate_target = candidate_target.unwrap_or(DEFAULT_CANDIDATE_TARGET);
     // When a KmerCache is available, sort by IDF descending (most discriminative first).
     // Otherwise sort by cardinality ascending (rarest first) — same logic as before.
     let mut by_weight: Vec<(u32, f64)> = unitig_colors
@@ -316,7 +331,7 @@ pub fn containment_rank(
 
     let mut candidate_set = RoaringBitmap::new();
     for (uid, _) in &by_weight {
-        if candidate_set.len() >= CANDIDATE_TARGET {
+        if candidate_set.len() >= candidate_target {
             break;
         }
         if let Some(colors) = unitig_colors.get(uid) {

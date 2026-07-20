@@ -159,6 +159,57 @@ enum Commands {
         ground_truth: Option<String>,
     },
 
+    /// Resistance & lineage typing: align a catalogue's reference alleles
+    /// against the indexed genomes and report per-genome resistance
+    /// (QRDR/RRDR/promoter/structural), lineage/genotype, and corpus-wide
+    /// allele frequencies. Uses align-once: each determinant is called once and
+    /// reported across every genome carrying the allele.
+    Type {
+        /// Path to the Dragon index directory
+        #[arg(short, long)]
+        index: PathBuf,
+
+        /// Additional index shards to search in parallel.
+        #[arg(long, value_name = "DIR")]
+        shard: Vec<PathBuf>,
+
+        /// Typing catalogue (TOML). See `catalogues/`.
+        #[arg(short, long)]
+        catalogue: PathBuf,
+
+        /// Output prefix. Writes `<prefix>.typing.tsv` (per genome) and
+        /// `<prefix>.alleles.tsv` (corpus allele frequencies). Use "-" for the
+        /// per-genome report on stdout only.
+        #[arg(short, long, default_value = "-")]
+        output: String,
+
+        /// Number of threads
+        #[arg(short = 'j', long, default_value = "4")]
+        threads: usize,
+
+        /// Maximum RAM usage in GB
+        #[arg(long, default_value = "4.0")]
+        max_ram: f64,
+
+        /// Max genomes reported per marker (surveillance scale). 0 = no cap.
+        #[arg(long, default_value = "100000")]
+        max_target_seqs: usize,
+
+        /// Minimum alignment identity to type a marker hit (0.0-1.0)
+        #[arg(long, default_value = "0.85")]
+        min_identity: f64,
+
+        /// Minimum query coverage to type a marker hit (0.0-1.0)
+        #[arg(long, default_value = "0.6")]
+        min_query_coverage: f64,
+
+        /// Minimum chain score. Defaults to 0 because typing catalogues contain
+        /// very short markers (lineage-barcode windows) that never reach the
+        /// gene-tuned threshold used by `search`.
+        #[arg(long, default_value = "0")]
+        min_chain_score: f64,
+    },
+
     /// Display information about a Dragon index
     Info {
         /// Path to the Dragon index directory
@@ -412,6 +463,12 @@ enum Commands {
         /// (full WFA alignment — requires /paths in the store; local store only for now)
         #[arg(short, long, default_value = "containment")]
         format: String,
+
+        /// Align-once mode (with -f blast6/blast7): align each distinct reference
+        /// window once and project it onto every genome sharing it. Output is
+        /// identical to the per-genome path; only the WFA count drops.
+        #[arg(long)]
+        align_once: bool,
     },
 
     /// Migrate a legacy bincode `paths.bin` to the mmap-friendly v2 format.
@@ -580,6 +637,8 @@ fn main() -> Result<()> {
                 parallel_shards: eff_parallel_shards,
                 cross_species: eff_cross_species,
                 align_once,
+                typing: None,
+                candidate_target: None,
             };
 
             let results = if shard.is_empty() {
@@ -664,6 +723,180 @@ fn main() -> Result<()> {
                 "Search complete: {} queries, {} total alignments",
                 results.len(),
                 results.iter().map(|r| r.alignments.len()).sum::<usize>()
+            );
+        }
+
+        Commands::Type {
+            index,
+            shard,
+            catalogue,
+            output,
+            threads,
+            max_ram,
+            max_target_seqs,
+            min_identity,
+            min_query_coverage,
+            min_chain_score,
+        } => {
+            log::info!("Dragon type: resistance & lineage typing");
+
+            let ctx = dragon::typing::TypingContext::from_path(&catalogue)
+                .context("loading typing catalogue")?;
+
+            // Only markers with a real DNA reference can be used as queries;
+            // skip (and warn about) any left as a placeholder.
+            let is_dna = |s: &str| {
+                !s.is_empty() && s.bytes().all(|b| matches!(b, b'A'|b'C'|b'G'|b'T'|b'a'|b'c'|b'g'|b't'|b'N'|b'n'))
+            };
+            let mut fasta = String::new();
+            let mut usable = 0usize;
+            for m in &ctx.catalogue.markers {
+                if is_dna(&m.ref_cds) {
+                    fasta.push('>');
+                    fasta.push_str(&m.name);
+                    fasta.push('\n');
+                    fasta.push_str(&m.ref_cds);
+                    fasta.push('\n');
+                    usable += 1;
+                } else {
+                    log::warn!(
+                        "marker '{}' has a placeholder/invalid ref_cds — skipping. \
+                         Populate it with the real reference CDS to type this gene.",
+                        m.name
+                    );
+                }
+            }
+            if usable == 0 {
+                anyhow::bail!(
+                    "no usable markers in catalogue '{}': every ref_cds is a placeholder. \
+                     Populate reference sequences (e.g. from CT18 / H37Rv) first.",
+                    catalogue.display()
+                );
+            }
+            log::info!("typing with {}/{} markers", usable, ctx.catalogue.markers.len());
+
+            // Write the marker reference alleles as the query set.
+            let query_path = std::env::temp_dir()
+                .join(format!("dragon_type_query_{}.fa", std::process::id()));
+            std::fs::write(&query_path, fasta).context("writing marker query FASTA")?;
+
+            let config = dragon::query::SearchConfig {
+                index_dir: index.clone().into(),
+                min_seed_len: 15,
+                max_seed_freq: 10_000,
+                // Typing catalogues mix long CDS markers with very short ones
+                // (lineage-barcode windows are ~120 bp). A chain-score floor
+                // tuned for genes silently discards every short marker — it
+                // dropped all 1,081 TB barcode windows, so no lineage was ever
+                // called. Identity and coverage are the meaningful filters here.
+                min_chain_score,
+                max_target_seqs: if max_target_seqs == 0 { usize::MAX } else { max_target_seqs },
+                threads,
+                max_ram_gb: max_ram,
+                min_identity,
+                min_query_coverage,
+                min_score_ratio: 0.0,
+                no_ml: false,
+                ml_weights_path: None,
+                dump_seeds_path: None,
+                ground_truth_genome: None,
+                // Set per length class below — batch mode is unsafe for short
+                // markers (see the partitioning code).
+                batch_queries: true,
+                parallel_shards: true,
+                cross_species: false,
+                align_once: true, // typing rides the align-once path
+                typing: Some(ctx.clone()),
+                // Surveillance typing must see EVERY carrier. The default cap
+                // fills the candidate set with wild-type carriers of a core
+                // gene and then stops, so genomes carrying a variant unitig at
+                // the locus are never aligned — on 12,845 Typhi genomes that
+                // lost the parC marker for 801/818 (98%) of the parC S80I
+                // carriers, i.e. it discarded precisely the resistant genomes.
+                candidate_target: Some(u64::MAX),
+            };
+
+            // Search one LENGTH CLASS at a time.
+            //
+            // Batch mode builds a single KmerCache for one `primary_k` chosen
+            // across the whole query set. A typing catalogue spans three orders
+            // of magnitude — ~120 bp lineage-barcode windows, ~200 bp promoter
+            // windows, multi-kb CDS — and the classes need different k. Batching
+            // them together silently returns ZERO hits for whichever class is
+            // outvoted: with genes only, all 1,081 barcode windows vanished (no
+            // lineage ever called); once barcodes dominated the catalogue it
+            // flipped and the genes lost their hits instead (rifampicin
+            // sensitivity fell from 94.9% to 49.6%). Both failures are silent.
+            //
+            // Partitioning keeps batch-mode speed while making each batch
+            // length-homogeneous.
+            let class_of = |len: usize| -> usize {
+                if len < 300 { 0 } else if len < 1500 { 1 } else { 2 }
+            };
+            let mut by_class: std::collections::BTreeMap<usize, Vec<&dragon::typing::catalogue::Marker>> =
+                std::collections::BTreeMap::new();
+            for m in &ctx.catalogue.markers {
+                if is_dna(&m.ref_cds) {
+                    by_class.entry(class_of(m.ref_cds.len())).or_default().push(m);
+                }
+            }
+
+            let mut records = Vec::new();
+            for (class, markers) in &by_class {
+                let mut fasta = String::new();
+                for m in markers {
+                    fasta.push('>');
+                    fasta.push_str(&m.name);
+                    fasta.push('\n');
+                    fasta.push_str(&m.ref_cds);
+                    fasta.push('\n');
+                }
+                let qp = std::env::temp_dir().join(format!(
+                    "dragon_type_q{}_{}.fa", class, std::process::id()));
+                std::fs::write(&qp, fasta).context("writing marker query FASTA")?;
+                log::info!(
+                    "typing length-class {} ({} markers, {}..{} bp)",
+                    class, markers.len(),
+                    markers.iter().map(|m| m.ref_cds.len()).min().unwrap_or(0),
+                    markers.iter().map(|m| m.ref_cds.len()).max().unwrap_or(0),
+                );
+
+                let results = if shard.is_empty() {
+                    dragon::query::search_with_overlays(&qp, &config)?
+                } else {
+                    let mut all = vec![index.clone()];
+                    all.extend(shard.clone());
+                    dragon::query::search_multi_index(&qp, &all, &config)?
+                };
+                let _ = std::fs::remove_file(&qp);
+
+                for result in &results {
+                    for aln in &result.alignments {
+                        let mut r = aln.clone();
+                        r.query_name = result.query_name.clone();
+                        records.push(r);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&query_path);
+            let report = dragon::typing::report::build_report(&records, &ctx.catalogue);
+
+            if output == "-" {
+                let mut w = std::io::stdout();
+                dragon::typing::report::write_tsv(&mut w, &report)?;
+            } else {
+                let per_genome = format!("{}.typing.tsv", output);
+                let alleles = format!("{}.alleles.tsv", output);
+                let mut w1 = std::fs::File::create(&per_genome)?;
+                dragon::typing::report::write_tsv(&mut w1, &report)?;
+                let mut w2 = std::fs::File::create(&alleles)?;
+                dragon::typing::report::write_allele_freq_tsv(&mut w2, &report)?;
+                log::info!("wrote {} and {}", per_genome, alleles);
+            }
+            log::info!(
+                "typed {} genomes; {} distinct alleles across the corpus",
+                report.genomes.len(),
+                report.allele_counts.len()
             );
         }
 
@@ -1474,7 +1707,7 @@ echo "  Download complete."
             }
         }
 
-        Commands::SearchZarr { zarr, query, output, format } => {
+        Commands::SearchZarr { zarr, query, output, format, align_once } => {
             // Dispatch on URL scheme: http(s):// → lazy HTTP reader; else filesystem.
             let zarr_str = zarr.to_string_lossy();
             let is_http = zarr_str.starts_with("http://") || zarr_str.starts_with("https://");
@@ -1509,7 +1742,7 @@ echo "  Download complete."
                 let mut first = true;
                 for rec in &records {
                     let paf = dragon::query::zarr_align::align_query(
-                        &aref, &rec.seq, &rec.name, 0, 10_000, 0.7, 0.3,
+                        &aref, &rec.seq, &rec.name, 0, 10_000, 0.7, 0.3, align_once,
                     )?;
                     dragon::io::blast::write_blast_tabular(
                         &mut writer, &paf, aref.db_size, want_header && first,

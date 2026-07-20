@@ -164,6 +164,8 @@ fn run_search_mode(
         parallel_shards: false,
         cross_species: false,
         align_once,
+        typing: None,
+        candidate_target: None,
     };
     search(query_path, &config).expect("search")
 }

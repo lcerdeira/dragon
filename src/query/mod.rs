@@ -270,6 +270,18 @@ pub struct SearchConfig {
     /// not genome count). Forces WFA (skips the graph-DP aligner). Default:
     /// false — every candidate is aligned independently.
     pub align_once: bool,
+    /// Resistance/genotype typing catalogue. When set (and `align_once` is on),
+    /// each align-once group whose query is a catalogue marker is typed once
+    /// and the result is attached to every member's PAF record as a `tp:Z:`
+    /// tag. Default: None (no typing). See `crate::typing`.
+    pub typing: Option<crate::typing::TypingContext>,
+    /// Soft cap on the greedy candidate-genome set during containment ranking.
+    /// `None` = library default (8000). The default loses carriers *biased by
+    /// genotype* once a collection exceeds it — the set fills with wild-type
+    /// carriers of a core gene and never reaches genomes carrying a variant
+    /// unitig at the locus. Typing sets this to the collection size so every
+    /// carrier is considered.
+    pub candidate_target: Option<u64>,
 }
 
 impl Default for SearchConfig {
@@ -293,6 +305,8 @@ impl Default for SearchConfig {
             parallel_shards: true,
             cross_species: false,
             align_once: false,
+            typing: None,
+            candidate_target: None,
         }
     }
 }
@@ -421,6 +435,15 @@ pub fn search(
         // multi-k fallback if initial containment finds no candidates.
         let primary_k = adaptive_kmer::adaptive_k(query.seq.len(), metadata.kmer_size);
 
+        // The batch KmerCache is built at ONE k (`metadata.kmer_size`), but
+        // `adaptive_k` picks k per query from its length: a short query gets a
+        // smaller k. Handing such a query the cache makes it look up k-mers the
+        // cache never stored, so it finds no seeds and returns ZERO hits — with
+        // no error. That silently erased short queries from every batch search
+        // (a 120 bp marker matched 974 genomes alone and 0 in batch mode).
+        // Only use the cache when its k is the k we are searching at.
+        let cache_for_k = if primary_k == metadata.kmer_size { cache } else { None };
+
         let containment_hits = {
             // First attempt at primary (adaptive) k.
             let hits = containment::containment_rank(
@@ -429,8 +452,9 @@ pub fn search(
                 &color_index,
                 primary_k,
                 config.max_seed_freq,
-                cache,
+                cache_for_k,
                 config.cross_species,
+                config.candidate_target,
             );
 
             if !hits.is_empty() {
@@ -454,6 +478,7 @@ pub fn search(
                         config.max_seed_freq,
                         None, // cache built for primary_k; smaller k needs live lookups
                         config.cross_species,
+                        config.candidate_target,
                     );
                     if !h.is_empty() {
                         best = h;
@@ -473,6 +498,7 @@ pub fn search(
             &unitigs,
             config.max_target_seqs,
             config.align_once,
+            config.typing.as_ref(),
         );
 
         // Stage 5: post-alignment filters

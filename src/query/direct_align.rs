@@ -58,6 +58,7 @@ fn rss_mb() -> Option<u64> {
 /// single WFA call and the alignment is projected onto every member — so WFA
 /// cost scales with sequence *diversity*, not genome *count*. The default
 /// (false) path aligns every candidate independently and is left untouched.
+#[allow(clippy::too_many_arguments)]
 pub fn direct_align_candidates(
     query: &[u8],
     query_name: &str,
@@ -66,10 +67,11 @@ pub fn direct_align_candidates(
     unitigs: &UnitigSet,
     max_candidates: usize,
     align_once: bool,
+    typing: Option<&crate::typing::TypingContext>,
 ) -> Vec<PafRecord> {
     if align_once {
         return direct_align_once(
-            query, query_name, candidates, path_index, unitigs, max_candidates,
+            query, query_name, candidates, path_index, unitigs, max_candidates, typing,
         );
     }
 
@@ -143,11 +145,7 @@ pub fn direct_align_candidates(
         }
     }
 
-    records.sort_by(|a, b| {
-        let a_score = extract_as_tag(a);
-        let b_score = extract_as_tag(b);
-        b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    records.sort_by(sort_records);
     records
 }
 
@@ -683,6 +681,7 @@ fn direct_align_once(
     path_index: &PathIndex,
     unitigs: &UnitigSet,
     max_candidates: usize,
+    typing: Option<&crate::typing::TypingContext>,
 ) -> Vec<PafRecord> {
     let to_process = candidates.len().min(max_candidates);
     log::info!(
@@ -786,6 +785,12 @@ fn direct_align_once(
         if groups.is_empty() { 0.0 } else { tasks.len() as f64 / groups.len() as f64 },
     );
 
+    // A marker is typed once per align-once group (the aligned strings are
+    // identical across members) and the compact result is attached to every
+    // member's PAF record as a `tp:Z:` tag. This is "align-once, report-
+    // everywhere typing": one codon-level call, projected across the corpus.
+    let marker = typing.and_then(|ctx| ctx.marker_for(query_name));
+
     for members in groups.values() {
         // All members share (query_oriented, t), so run WFA on the first.
         let representative = &tasks[members[0]];
@@ -793,9 +798,24 @@ fn direct_align_once(
             Some(a) => a,
             None => continue,
         };
+
+        // Compute the typing tag once for this group (if typing is active and
+        // this query is a catalogue marker).
+        let typing_tag: Option<String> = marker.map(|m| {
+            let qa: Vec<u8> = alignment.query_aligned.bytes().collect();
+            let ta: Vec<u8> = alignment.text_aligned.bytes().collect();
+            let bpos = typing
+                .map(|ctx| ctx.barcode_positions(&m.name))
+                .unwrap_or(&[]);
+            let t = crate::typing::type_marker_oriented(
+                m, bpos, &qa, &ta, representative.is_reverse,
+            );
+            crate::typing::TypingWire::from_typing(&t).to_tag()
+        });
+
         for &idx in members {
             let task = &tasks[idx];
-            records.push(wfa_project(
+            let mut record = wfa_project(
                 &alignment,
                 &task.prep,
                 query,
@@ -805,15 +825,15 @@ fn direct_align_once(
                 task.genome_len,
                 candidates,
                 task.is_reverse,
-            ));
+            );
+            if let Some(tag) = &typing_tag {
+                record.tags.push(tag.clone());
+            }
+            records.push(record);
         }
     }
 
-    records.sort_by(|a, b| {
-        let a_score = extract_as_tag(a);
-        let b_score = extract_as_tag(b);
-        b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    records.sort_by(sort_records);
     records
 }
 
@@ -970,6 +990,26 @@ fn containment_tags(hit: &ContainmentHit, query_len: usize) -> Vec<String> {
     }
     tags.push(format!("n_eff:i:{}", hit.total_query_kmers));
     tags
+}
+
+/// Total order over output records: descending alignment score, then
+/// `(target_name, target_start, strand)` as tiebreakers.
+///
+/// The tiebreakers are what make the output *deterministic*: sorting by score
+/// alone leaves tied records (e.g. several genomes carrying an identical gene)
+/// in whatever order they were produced, which differs between the per-genome
+/// and align-once paths because align-once emits records grouped by shared
+/// reference window. With the tiebreakers, both paths emit byte-identical
+/// files, and downstream `max_target_seqs` truncation picks the same records.
+fn sort_records(a: &PafRecord, b: &PafRecord) -> std::cmp::Ordering {
+    let a_score = extract_as_tag(a);
+    let b_score = extract_as_tag(b);
+    b_score
+        .partial_cmp(&a_score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.target_name.cmp(&b.target_name))
+        .then_with(|| a.target_start.cmp(&b.target_start))
+        .then_with(|| a.strand.cmp(&b.strand))
 }
 
 fn extract_as_tag(record: &PafRecord) -> f64 {
