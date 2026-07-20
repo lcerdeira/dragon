@@ -523,7 +523,50 @@ pub fn build_path_index(
             0.0
         }
     );
+    // The walk is streamed as v2, which stores an absolute unitig id per step.
+    // v4 re-encodes each step as an index into the predecessor's successor
+    // list — typically 0-3, so one byte instead of ~3.2 — and adds the
+    // checkpoint table that `iter_window` needs for windowed decoding.
+    // Converting here means a freshly built index is compact without the
+    // manual v2 -> v3 -> v4 migration-binary hop.
+    //
+    // Opt-in for now (DRAGON_PATHS_V4=1) rather than default. zarr_backend
+    // now exports and reads the v4 layout, so the export blocker is gone;
+    // what remains is that every already-published index and store was built
+    // as v2, so flipping the default is a release decision, not a code one.
+    if std::env::var("DRAGON_PATHS_V4").is_ok() {
+        compact_paths_to_v4(&path_file)?;
+    }
+
     log::info!("Path index saved to {:?}", path_file);
+    Ok(())
+}
+
+/// Re-encode a v2 `paths.bin` in place as v4, via a temporary file that is
+/// installed atomically. The v2 file is only removed once the v4 file is
+/// complete and has been reopened successfully, so an interrupted run leaves
+/// the original readable.
+fn compact_paths_to_v4(path_file: &Path) -> Result<()> {
+    let tmp = path_file.with_extension("bin.v4.tmp");
+    let stats = crate::index::paths_v4::migrate_v2_to_v4(path_file, &tmp)
+        .with_context(|| format!("re-encode {path_file:?} as v4"))?;
+
+    if stats.new_size == 0 {
+        anyhow::bail!("v4 re-encoding produced an empty file for {path_file:?}");
+    }
+    // Prove the result is readable before discarding the v2 original.
+    crate::index::paths_v4::MmapPathIndexV4::open(&tmp)
+        .with_context(|| format!("verify re-encoded {tmp:?}"))?;
+
+    std::fs::rename(&tmp, path_file)
+        .with_context(|| format!("install {tmp:?} as {path_file:?}"))?;
+
+    log::info!(
+        "Path index re-encoded v2 -> v4: {:.2} GB -> {:.2} GB ({:.2}x smaller)",
+        stats.old_size as f64 / 1e9,
+        stats.new_size as f64 / 1e9,
+        stats.old_size as f64 / stats.new_size.max(1) as f64,
+    );
     Ok(())
 }
 

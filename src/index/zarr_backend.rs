@@ -279,12 +279,18 @@ fn write_colors(
     Ok(total)
 }
 
-/// Export `paths.bin` (must be in v2 format) as `/paths/offsets` and
-/// `/paths/blobs` Zarr arrays. The on-disk v2 layout is
-/// header + offsets-table + concatenated-blobs; we copy the offsets
-/// table verbatim (rebased so that offsets[0] == 0) and stream the
-/// blob region into a Zstd-compressed chunked array. Memory bounded by
-/// PATHS_BLOB_CHUNK_SIZE (4 MiB), regardless of total file size.
+/// Export `paths.bin` (v2 or v4) as arrays under `/paths`.
+///
+/// Both formats share the same shape on disk — a genome offset table over a
+/// region of concatenated per-genome blobs — so both export as
+/// `/paths/offsets` (rebased so offsets[0] == 0) plus a Zstd-compressed
+/// chunked `/paths/blobs`. v4 additionally carries the shared CSR successor
+/// table its step stream indexes into, written as `/paths/succ_offsets` and
+/// `/paths/succ_values`.
+///
+/// The format is recorded as the `paths_format` attribute on the `/paths`
+/// group so the reader knows which decoder to use. Stores published before
+/// this attribute existed are all v2, hence the reader's absent => 2 default.
 fn write_paths(
     index_dir: &Path,
     store: ReadableWritableListableStorage,
@@ -293,17 +299,27 @@ fn write_paths(
     if !path_file.exists() {
         anyhow::bail!("paths.bin not found in {:?}", index_dir);
     }
-    if !crate::index::paths_v2::is_v2(&path_file)? {
-        anyhow::bail!(
-            "paths.bin in {:?} is in legacy bincode format; \
-             run 'dragon migrate-paths -i <index>' first",
-            index_dir
-        );
-    }
 
     let file = std::fs::File::open(&path_file)?;
     let mmap = unsafe { memmap2::Mmap::map(&file)? };
 
+    if crate::index::paths_v4::is_v4(&path_file)? {
+        write_paths_v4(&mmap, store)
+    } else if crate::index::paths_v2::is_v2(&path_file)? {
+        write_paths_v2(&mmap, store)
+    } else {
+        anyhow::bail!(
+            "paths.bin in {:?} is in legacy bincode format; \
+             run 'dragon migrate-paths -i <index>' first",
+            index_dir
+        )
+    }
+}
+
+fn write_paths_v2(
+    mmap: &memmap2::Mmap,
+    store: ReadableWritableListableStorage,
+) -> Result<u64> {
     // Header: magic(8) + version(4) + num_genomes(8) + reserved(8) = 28 bytes
     const HEADER_SIZE: usize = 28;
     let num_genomes = u64::from_le_bytes(mmap[12..20].try_into().unwrap());
@@ -313,23 +329,113 @@ fn write_paths(
         anyhow::bail!("paths.bin truncated within offset table");
     }
 
-    // Read absolute offsets, rebase to relative for the Zarr blob array.
     let abs_offsets: Vec<u64> = (0..=num_genomes as usize)
         .map(|i| {
             let p = HEADER_SIZE + i * 8;
             u64::from_le_bytes(mmap[p..p + 8].try_into().unwrap())
         })
         .collect();
+
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("paths_format".into(), serde_json::json!(2u32));
+    write_paths_group(mmap, store, num_genomes, &abs_offsets, attrs)
+}
+
+fn write_paths_v4(
+    mmap: &memmap2::Mmap,
+    store: ReadableWritableListableStorage,
+) -> Result<u64> {
+    use crate::index::paths_v4::HEADER_SIZE;
+    if (mmap.len() as u64) < HEADER_SIZE {
+        anyhow::bail!("paths.bin truncated within v4 header");
+    }
+    let rd_u64 = |p: usize| u64::from_le_bytes(mmap[p..p + 8].try_into().unwrap());
+    let num_genomes = rd_u64(16);
+    let num_unitigs = rd_u64(24);
+    let succ_offsets_pos = rd_u64(32) as usize;
+    let succ_values_pos = rd_u64(40) as usize;
+    let genome_table_pos = rd_u64(48) as usize;
+
+    let table_end = genome_table_pos + (num_genomes as usize + 1) * 8;
+    if mmap.len() < table_end
+        || succ_values_pos < succ_offsets_pos
+        || genome_table_pos < succ_values_pos
+    {
+        anyhow::bail!("paths.bin v4 truncated or malformed within tables");
+    }
+
+    let succ_offsets: Vec<u64> = (succ_offsets_pos..succ_values_pos)
+        .step_by(8)
+        .map(|p| u64::from_le_bytes(mmap[p..p + 8].try_into().unwrap()))
+        .collect();
+    let succ_values: Vec<u32> = (succ_values_pos..genome_table_pos)
+        .step_by(4)
+        .map(|p| u32::from_le_bytes(mmap[p..p + 4].try_into().unwrap()))
+        .collect();
+    let abs_offsets: Vec<u64> = (genome_table_pos..table_end)
+        .step_by(8)
+        .map(|p| u64::from_le_bytes(mmap[p..p + 8].try_into().unwrap()))
+        .collect();
+
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("paths_format".into(), serde_json::json!(4u32));
+    attrs.insert("num_unitigs".into(), serde_json::json!(num_unitigs));
+    let blob_len = write_paths_group(mmap, store.clone(), num_genomes, &abs_offsets, attrs)?;
+
+    log::info!(
+        "Writing /paths CSR successor table ({} offsets, {} edges)",
+        succ_offsets.len(),
+        succ_values.len()
+    );
+
+    // The CSR table is read in full on every open, but it is large enough
+    // (~60 MB/shard) to be worth compressing and chunking rather than
+    // stuffing into a single chunk like /paths/offsets.
+    let so_array = ArrayBuilder::new(
+        vec![succ_offsets.len() as u64],
+        vec![SA_CHUNK_SIZE],
+        data_type::uint64(),
+        0u64,
+    )
+    .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(ZSTD_LEVEL, false))])
+    .dimension_names(["node"].into())
+    .build(store.clone(), "/paths/succ_offsets")?;
+    so_array.store_metadata()?;
+    so_array.store_array_subset(&so_array.subset_all(), succ_offsets.as_slice())?;
+
+    let sv_array = ArrayBuilder::new(
+        vec![succ_values.len() as u64],
+        vec![SA_CHUNK_SIZE],
+        data_type::uint32(),
+        0u32,
+    )
+    .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(ZSTD_LEVEL, false))])
+    .dimension_names(["edge"].into())
+    .build(store, "/paths/succ_values")?;
+    sv_array.store_metadata()?;
+    sv_array.store_array_subset(&sv_array.subset_all(), succ_values.as_slice())?;
+
+    Ok(blob_len)
+}
+
+/// Shared writer for the `/paths` group, `/paths/offsets` and `/paths/blobs`.
+/// `abs_offsets` are file-absolute blob boundaries; they get rebased so the
+/// Zarr blob array starts at 0. Memory bounded by PATHS_BLOB_CHUNK_SIZE
+/// (4 MiB) regardless of total file size.
+fn write_paths_group(
+    mmap: &memmap2::Mmap,
+    store: ReadableWritableListableStorage,
+    num_genomes: u64,
+    abs_offsets: &[u64],
+    attributes: serde_json::Map<String, serde_json::Value>,
+) -> Result<u64> {
     let blob_start = abs_offsets[0] as usize;
     let blob_end = abs_offsets[num_genomes as usize] as usize;
     if blob_end > mmap.len() || blob_start > blob_end {
         anyhow::bail!("paths.bin offset table points beyond file end");
     }
     let blob_len = blob_end - blob_start;
-    let rel_offsets: Vec<u64> = abs_offsets
-        .iter()
-        .map(|&o| o - abs_offsets[0])
-        .collect();
+    let rel_offsets: Vec<u64> = abs_offsets.iter().map(|&o| o - abs_offsets[0]).collect();
 
     log::info!(
         "Writing /paths ({} genomes, blob {} bytes, chunk={} B, zstd-{})",
@@ -337,7 +443,8 @@ fn write_paths(
     );
 
     // /paths group
-    let group = GroupBuilder::new().build(store.clone(), "/paths")?;
+    let mut group = GroupBuilder::new().build(store.clone(), "/paths")?;
+    group.attributes_mut().extend(attributes);
     group.store_metadata()?;
 
     // /paths/offsets (n+1 entries, single chunk).
@@ -640,6 +747,66 @@ impl ZarrColorIndex {
         Ok(RoaringBitmap::deserialize_from(bytes.as_slice())?)
     }
 
+    /// Decode every unitig's colour bitmap in a single sequential pass.
+    ///
+    /// `get_colors` issues one subset read per unitig, and because
+    /// `/colors/bitmaps` is chunked and Zstd-compressed, each read
+    /// decompresses whole chunks. Calling it in a loop over N unitigs
+    /// therefore re-decompresses the same chunks O(N) times — on a
+    /// 531k-unitig store that alone accounted for ~97% of `search-zarr`
+    /// start-up. This walks the array once in large windows, so each
+    /// compressed chunk is touched once.
+    ///
+    /// Peak extra memory is one window plus the returned bitmaps (which the
+    /// caller was already materialising).
+    pub fn load_all_colors(&self) -> Result<Vec<RoaringBitmap>> {
+        const WINDOW: u64 = 8 * 1_048_576;
+
+        let n = self.num_unitigs;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let all = ArraySubset::new_with_ranges(&[0..n + 1]);
+        let offs: Vec<u64> = self
+            .offsets
+            .retrieve_array_subset(&all)
+            .context("read /colors/offsets")?;
+
+        let total = *offs.last().unwrap_or(&0);
+        let mut out = Vec::with_capacity(n as usize);
+        // Bytes currently buffered: `buf` holds [win_start, win_start+buf.len()).
+        let mut buf: Vec<u8> = Vec::new();
+        let mut win_start: u64 = 0;
+
+        for uid in 0..n as usize {
+            let (start, end) = (offs[uid], offs[uid + 1]);
+            if end <= start {
+                out.push(RoaringBitmap::new());
+                continue;
+            }
+            let buffered = win_start..win_start + buf.len() as u64;
+            if !(buffered.contains(&start) && end <= buffered.end) {
+                // A single bitmap can exceed WINDOW, so never fetch less than
+                // this unitig needs.
+                let len = WINDOW.max(end - start).min(total - start);
+                let subset = ArraySubset::new_with_ranges(&[start..start + len]);
+                buf = self
+                    .bitmaps
+                    .retrieve_array_subset(&subset)
+                    .with_context(|| format!("read /colors/bitmaps [{start}, {})", start + len))?;
+                win_start = start;
+            }
+            let lo = (start - win_start) as usize;
+            let hi = (end - win_start) as usize;
+            out.push(
+                RoaringBitmap::deserialize_from(&buf[lo..hi])
+                    .with_context(|| format!("deserialise colour bitmap for unitig {uid}"))?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn num_unitigs(&self) -> u64 { self.num_unitigs }
     pub fn num_genomes(&self) -> u64 { self.num_genomes }
 }
@@ -651,6 +818,12 @@ impl ZarrColorIndex {
 pub struct ZarrPathIndex {
     offsets: Array<FilesystemStore>,
     blobs: Array<FilesystemStore>,
+    /// v4 CSR successor table, loaded eagerly — every blob decode indexes
+    /// into it, so lazy per-step Zarr reads would be pathological. Empty for
+    /// v2 stores.
+    succ_offsets: Vec<u64>,
+    succ_values: Vec<u32>,
+    paths_format: u32,
     pub num_genomes: u64,
 }
 
@@ -663,6 +836,33 @@ impl ZarrPathIndex {
         let blobs = Array::open(store.clone(), "/paths/blobs")
             .context("open /paths/blobs")?;
 
+        // Stores published before v4 support carry no `paths_format`; they
+        // are all v2.
+        let paths_group = zarrs::group::Group::open(store.clone(), "/paths")
+            .context("open /paths group")?;
+        let paths_format = paths_group
+            .attributes()
+            .get("paths_format")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2) as u32;
+
+        let (succ_offsets, succ_values) = if paths_format == 4 {
+            let so = Array::open(store.clone(), "/paths/succ_offsets")
+                .context("open /paths/succ_offsets")?;
+            let sv = Array::open(store.clone(), "/paths/succ_values")
+                .context("open /paths/succ_values")?;
+            (
+                so.retrieve_array_subset::<Vec<u64>>(&so.subset_all())
+                    .context("read /paths/succ_offsets")?,
+                sv.retrieve_array_subset::<Vec<u32>>(&sv.subset_all())
+                    .context("read /paths/succ_values")?,
+            )
+        } else if paths_format == 2 {
+            (Vec::new(), Vec::new())
+        } else {
+            anyhow::bail!("unsupported paths_format {paths_format} in {zarr_path:?}");
+        };
+
         let root = zarrs::group::Group::open(store, "/")?;
         let num_genomes = root
             .attributes()
@@ -670,7 +870,14 @@ impl ZarrPathIndex {
             .and_then(|v| v.as_u64())
             .unwrap_or(offsets.shape()[0].saturating_sub(1));
 
-        Ok(Self { offsets, blobs, num_genomes })
+        Ok(Self {
+            offsets,
+            blobs,
+            succ_offsets,
+            succ_values,
+            paths_format,
+            num_genomes,
+        })
     }
 
     /// Decode the path for `genome_id`. Returns `None` if out of range.
@@ -690,6 +897,21 @@ impl ZarrPathIndex {
         }
         let blob_subset = ArraySubset::new_with_ranges(&[start..end]);
         let blob: Vec<u8> = self.blobs.retrieve_array_subset(&blob_subset)?;
+
+        if self.paths_format == 4 {
+            let (name, genome_length, steps) = crate::index::paths_v4::decode_blob(
+                &blob,
+                &self.succ_offsets,
+                &self.succ_values,
+            )
+            .with_context(|| format!("decode v4 path blob for genome {genome_id}"))?;
+            return Ok(Some(crate::index::paths::GenomePath {
+                genome_id,
+                genome_name: name,
+                genome_length,
+                steps,
+            }));
+        }
 
         // Decode the same varint format as paths_v2::MmapPathIndex::get_path:
         //   varint name_length, bytes name, varint genome_length,
@@ -848,6 +1070,142 @@ mod tests {
         let read: Vec<u8> = arr
             .retrieve_array_subset::<Vec<u8>>(&arr.subset_all())?;
         assert_eq!(read.len() as u64, stats.text_len);
+        Ok(())
+    }
+
+    /// Same smoke test against a v4 paths.bin — `/paths` must still be
+    /// exported, since a missing `/paths` silently disables full WFA
+    /// alignment in `dragon search-zarr`.
+    #[test]
+    fn export_roundtrip_smoke_v4() -> Result<()> {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let tmp = tempfile::tempdir()?;
+        let idx_dir = build_tiny_index(tmp.path(), 1)?;
+
+        let v4_tmp = tmp.path().join("paths_v4.bin");
+        crate::index::paths_v4::migrate_v2_to_v4(&idx_dir.join("paths.bin"), &v4_tmp)?;
+        std::fs::rename(&v4_tmp, idx_dir.join("paths.bin"))?;
+
+        let zarr_dir = tmp.path().join("out_v4.zarr");
+        let stats = export_to_zarr(&idx_dir, &zarr_dir)?;
+        assert_eq!(stats.num_unitigs, 2);
+        assert_eq!(stats.num_genomes, 1);
+        assert!(stats.paths_bytes > 0, "paths_bytes should be non-zero for v4");
+
+        // The v4-only arrays must exist and the reader must pick them up.
+        let idx = ZarrPathIndex::open(&zarr_dir)?;
+        assert_eq!(idx.paths_format, 4);
+        assert!(!idx.succ_offsets.is_empty());
+        assert!(idx.get_path(0)?.is_some());
+        Ok(())
+    }
+
+    /// `load_all_colors` is a pure optimisation of a `get_colors` loop — it
+    /// exists because the per-unitig form re-decompresses each Zstd chunk
+    /// once per unitig inside it. It must agree bitmap-for-bitmap.
+    #[test]
+    fn load_all_colors_matches_get_colors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let idx = build_tiny_index(tmp.path(), 5)?;
+        let zarr = tmp.path().join("store.zarr");
+        export_to_zarr(&idx, &zarr)?;
+
+        let colors = ZarrColorIndex::open(&zarr)?;
+        let bulk = colors.load_all_colors()?;
+        assert_eq!(bulk.len() as u64, colors.num_unitigs());
+        for uid in 0..colors.num_unitigs() {
+            assert_eq!(
+                bulk[uid as usize],
+                colors.get_colors(uid as u32)?,
+                "colour bitmap mismatch for unitig {uid}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build a minimal but complete index dir (fm + colors + v2 paths.bin)
+    /// over `n_genomes` synthetic genomes. Returns the index dir.
+    fn build_tiny_index(root: &Path, n_genomes: usize) -> Result<std::path::PathBuf> {
+        let idx_dir = root.join("idx");
+        std::fs::create_dir_all(&idx_dir)?;
+
+        let text = b"ACGTACGT$TTGGCCAA$".to_vec();
+        let lengths = [8u64, 8];
+        let unitigs = UnitigSet::from_fm_text(&text, &lengths);
+        build_fm_index(&unitigs, &idx_dir)?;
+
+        let color_tsv = idx_dir.join("colors.tsv");
+        let mut tsv = String::new();
+        for uid in 0..2 {
+            for g in 0..n_genomes {
+                tsv.push_str(&format!("{uid}\t{g}\n"));
+            }
+        }
+        std::fs::write(&color_tsv, tsv)?;
+        crate::index::color::build_color_index(&color_tsv, &idx_dir, n_genomes)?;
+
+        let g_dir = root.join("genomes");
+        std::fs::create_dir_all(&g_dir)?;
+        for g in 0..n_genomes {
+            std::fs::write(
+                g_dir.join(format!("g{g}.fa")),
+                format!(">g{g}\n{}\n", "ACGTACGT".repeat(6 + g)),
+            )?;
+        }
+        crate::index::paths::build_path_index(&g_dir, &unitigs, &idx_dir, 31)?;
+        Ok(idx_dir)
+    }
+
+    /// A v4 paths.bin must export to Zarr and read back byte-for-byte the
+    /// same paths as the v2 original — the whole point of the v4 store is
+    /// that it is smaller, not different.
+    #[test]
+    fn zarr_paths_v2_v4_parity() -> Result<()> {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let tmp = tempfile::tempdir()?;
+        let idx_v2 = build_tiny_index(tmp.path(), 3)?;
+
+        // Second index dir sharing the same fm/colors, with paths.bin
+        // re-encoded to v4.
+        let idx_v4 = tmp.path().join("idx_v4");
+        std::fs::create_dir_all(&idx_v4)?;
+        for entry in std::fs::read_dir(&idx_v2)? {
+            let e = entry?;
+            if e.file_type()?.is_file() {
+                std::fs::copy(e.path(), idx_v4.join(e.file_name()))?;
+            }
+        }
+        let v4_tmp = tmp.path().join("paths_v4.bin");
+        crate::index::paths_v4::migrate_v2_to_v4(&idx_v2.join("paths.bin"), &v4_tmp)?;
+        std::fs::rename(&v4_tmp, idx_v4.join("paths.bin"))?;
+        assert!(crate::index::paths_v4::is_v4(&idx_v4.join("paths.bin"))?);
+
+        let zarr_v2 = tmp.path().join("v2.zarr");
+        let zarr_v4 = tmp.path().join("v4.zarr");
+        let stats_v2 = export_to_zarr(&idx_v2, &zarr_v2)?;
+        let stats_v4 = export_to_zarr(&idx_v4, &zarr_v4)?;
+        assert!(stats_v2.paths_bytes > 0, "v2 /paths must be exported");
+        assert!(stats_v4.paths_bytes > 0, "v4 /paths must be exported");
+
+        let p2 = ZarrPathIndex::open(&zarr_v2)?;
+        let p4 = ZarrPathIndex::open(&zarr_v4)?;
+        assert_eq!(p2.num_genomes(), p4.num_genomes());
+        assert!(p2.num_genomes() > 0);
+
+        for gid in 0..p2.num_genomes() as u32 {
+            let a = p2.get_path(gid)?.expect("v2 path present");
+            let b = p4.get_path(gid)?.expect("v4 path present");
+            assert_eq!(a.genome_name, b.genome_name, "genome {gid} name");
+            assert_eq!(a.genome_length, b.genome_length, "genome {gid} length");
+            assert_eq!(a.steps.len(), b.steps.len(), "genome {gid} step count");
+            for (i, (x, y)) in a.steps.iter().zip(b.steps.iter()).enumerate() {
+                assert_eq!(x.unitig_id, y.unitig_id, "genome {gid} step {i} unitig");
+                assert_eq!(x.is_reverse, y.is_reverse, "genome {gid} step {i} rev");
+                assert_eq!(x.genome_offset, y.genome_offset, "genome {gid} step {i} off");
+            }
+        }
         Ok(())
     }
 
