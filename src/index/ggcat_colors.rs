@@ -279,6 +279,33 @@ pub fn build_color_drgn_direct(
 
     log::info!("Writing {} bitmaps to colors.drgn", bitmaps.len());
 
+    // Write the deduplicated v2 layout rather than one serialised bitmap per
+    // unitig. Colour sets are massively repeated — every unitig of the core
+    // genome carries the same set — so storing each one separately inflates
+    // the file by the ratio of unitigs to distinct sets. v2 keeps one copy of
+    // each distinct set in a pool and gives each unitig a 4-byte set id.
+    //
+    // v2 addresses its pool with u32 offsets, so it cannot represent more than
+    // 4 GB of pool data; the writer reports that case and we fall back to the
+    // v1 layout, which has no such limit.
+    let num_genomes = header.colors_count as usize;
+    match crate::index::color::write_color_index_v2(&bitmaps, output_dir, num_genomes) {
+        Ok(stats) => {
+            log::info!(
+                "  colors.drgn v2: {} unitigs -> {} distinct sets ({:.1}x dedup), {:.1} MB",
+                stats.num_unitigs,
+                stats.num_sets,
+                stats.num_unitigs as f64 / stats.num_sets.max(1) as f64,
+                stats.on_disk_bytes as f64 / 1_048_576.0,
+            );
+            return Ok(header);
+        }
+        Err(e) => {
+            log::warn!("  v2 colour index unavailable ({e}); falling back to v1");
+        }
+    }
+
+
     // Serialize to on-disk format (matches color::build_color_index layout)
     let num_unitigs = bitmaps.len();
     let num_genomes = header.colors_count as usize;
