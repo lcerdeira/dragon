@@ -1,5 +1,6 @@
 pub mod auto_batch;
 pub mod color;
+pub mod color_codec;
 pub mod dbg;
 pub mod fm;
 pub mod ggcat_colors;
@@ -34,8 +35,23 @@ pub fn build_index_with_options(
     threads: usize,
     max_ram_bytes: Option<usize>,
 ) -> Result<()> {
+    // min k-mer multiplicity 1: correct for assembly inputs.
+    build_index_full(genome_dir, output_dir, kmer_size, threads, max_ram_bytes, 1)
+}
+
+/// As [`build_index_with_options`], with an explicit minimum k-mer multiplicity
+/// (GGCAT `-s`). Pass ≥2 for read inputs to filter sequencing-error k-mers, so
+/// a directory of per-sample reads can be indexed directly.
+pub fn build_index_full(
+    genome_dir: &Path,
+    output_dir: &Path,
+    kmer_size: usize,
+    threads: usize,
+    max_ram_bytes: Option<usize>,
+    min_abundance: usize,
+) -> Result<()> {
     log::info!("Building Dragon index from {:?}", genome_dir);
-    log::info!("Parameters: k={}, threads={}", kmer_size, threads);
+    log::info!("Parameters: k={}, threads={}, min-abundance={}", kmer_size, threads, min_abundance);
     if let Some(ram) = max_ram_bytes {
         log::info!("Low-memory mode: RAM budget {} GB", ram as f64 / 1_073_741_824.0);
     }
@@ -83,7 +99,7 @@ pub fn build_index_with_options(
     } else {
         // Step 1: Build colored compacted de Bruijn graph
         log::info!("Step 1/5: Building colored compacted de Bruijn graph...");
-        dbg::build_cdbg(genome_dir, output_dir, kmer_size, threads)?
+        dbg::build_cdbg_ab(genome_dir, output_dir, kmer_size, threads, min_abundance)?
     };
 
     let fm_exists = output_dir.join("fm_index.bin").exists();
