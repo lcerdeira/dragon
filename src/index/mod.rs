@@ -133,9 +133,10 @@ pub fn build_index_full(
         fm::build_fm_index_with_ram(&unitigs, output_dir, max_ram_bytes)?;
     }
 
-    // Step 5: Build genome path index
+    // Step 5: Build genome path index, then compress it (v2 -> v4 -> v5).
     log::info!("Step 5/5: Building genome path index...");
     paths::build_path_index(genome_dir, &unitigs, output_dir, kmer_size)?;
+    paths::compress_path_index(output_dir)?;
 
     // Step 6: Build specificity index (private unitig sets per genome)
     log::info!("Step 6: Building specificity index...");
