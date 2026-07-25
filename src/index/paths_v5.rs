@@ -62,7 +62,11 @@ pub const MAGIC: &[u8; 8] = b"DRGNPTH5";
 pub const VERSION: u32 = 1;
 pub const HEADER_SIZE: u64 = 64;
 pub const DEFAULT_BLOCK_GENOMES: u32 = 8;
-const ZSTD_LEVEL: i32 = 19;
+// Level 12 sits at the knee: on a real block it captures ~88% of level 19's
+// ratio at roughly a twelfth of the compression time. Since the index build is
+// already the slow half of Dragon, the extra ratio from higher levels is not
+// worth multiplying build time.
+const ZSTD_LEVEL: i32 = 12;
 
 /// One row of the block table.
 #[derive(Clone, Copy)]
