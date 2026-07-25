@@ -300,6 +300,20 @@ fn write_paths(
         anyhow::bail!("paths.bin not found in {:?}", index_dir);
     }
 
+    // v5 is block-zstd'd; the exporter understands v4 and applies its own
+    // chunked zstd, so decompress v5 to a temporary v4 file and export that
+    // rather than teach the exporter a second layout.
+    if crate::index::paths_v5::is_v5(&path_file)? {
+        let tmp = index_dir.join("paths.bin.v4-for-zarr.tmp");
+        crate::index::paths_v5::migrate_v5_to_v4(&path_file, &tmp)
+            .context("decompress v5 paths to v4 for Zarr export")?;
+        let file = std::fs::File::open(&tmp)?;
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let r = write_paths_v4(&mmap, store);
+        let _ = std::fs::remove_file(&tmp);
+        return r;
+    }
+
     let file = std::fs::File::open(&path_file)?;
     let mmap = unsafe { memmap2::Mmap::map(&file)? };
 
@@ -1059,8 +1073,7 @@ mod tests {
         assert_eq!(stats.num_unitigs, 2);
         assert_eq!(stats.num_genomes, 1);
         assert!(stats.text_len >= 16);
-        // /paths should now have been exported (paths.bin is v2 since
-        // build_path_index writes v2 by default).
+        // /paths should now have been exported (build_path_index writes v2).
         assert!(stats.paths_bytes > 0, "paths_bytes should be non-zero");
 
         // Round-trip read: reopen the store and verify /text bytes match.

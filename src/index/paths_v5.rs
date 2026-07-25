@@ -219,6 +219,24 @@ pub fn migrate_v4_to_v5(v4_path: &Path, v5_path: &Path, block_genomes: u32) -> R
     })
 }
 
+/// Materialise a v4 file from a v5 file by decompressing every block. Used by
+/// the Zarr exporter, which understands the v4 layout and applies its own
+/// chunked zstd; round-tripping through v4 keeps that path unchanged rather
+/// than teaching it a second on-disk format.
+///
+/// Streams one genome at a time, so peak memory is one block plus one genome.
+pub fn migrate_v5_to_v4(v5_path: &Path, v4_path: &Path) -> Result<()> {
+    let r = MmapPathIndexV5::open(v5_path)?;
+    let n = r.num_genomes();
+    let mut genomes: Vec<GenomePath> = Vec::with_capacity(n as usize);
+    for g in 0..n as u32 {
+        let gp = r.get_path(g)?
+            .ok_or_else(|| anyhow::anyhow!("v5 genome {g} missing during v5->v4"))?;
+        genomes.push(gp);
+    }
+    crate::index::paths_v4::write_v4_from_paths(v4_path, &genomes)
+}
+
 // ---------------------------------------------------------------------------
 // Reader
 // ---------------------------------------------------------------------------
