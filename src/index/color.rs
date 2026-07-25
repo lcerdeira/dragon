@@ -27,6 +27,7 @@ const COLOR_INDEX_MAGIC_V1: u32 = 0x4452_474E; // "DRGN"
 const COLOR_INDEX_MAGIC_V2: u32 = 0x4452_474E; // same 4 bytes; version field differentiates
 const COLOR_INDEX_VERSION_V1: u32 = 1;
 const COLOR_INDEX_VERSION_V2: u32 = 2;
+const COLOR_INDEX_VERSION_V3: u32 = 3;
 
 // ─── On-disk headers ────────────────────────────────────────────────────────
 
@@ -69,6 +70,15 @@ enum ColorIndexInner {
         pool_offsets_start: usize,
         /// Byte offset where the concatenated bitmap bytes start.
         pool_data_start: usize,
+    },
+    /// v3: one adaptively-encoded set per unitig (see `color_codec`). Same
+    /// offset-table shape as v1, but each payload is the smallest of a
+    /// sparse/dense/complement encoding instead of a RoaringBitmap.
+    V3 {
+        num_unitigs: u64,
+        num_genomes: u64,
+        offsets_start: usize,
+        data_start: usize,
     },
 }
 
@@ -134,6 +144,21 @@ impl ColorIndex {
                 )?;
                 Ok(bm)
             }
+            ColorIndexInner::V3 {
+                num_unitigs,
+                num_genomes,
+                offsets_start,
+                data_start,
+            } => {
+                let id = unitig_id as usize;
+                if id >= *num_unitigs as usize {
+                    return Ok(RoaringBitmap::new());
+                }
+                let op = offsets_start + id * 8;
+                let start = u64::from_le_bytes(self.data[op..op + 8].try_into().unwrap()) as usize;
+                let end = u64::from_le_bytes(self.data[op + 8..op + 16].try_into().unwrap()) as usize;
+                crate::index::color_codec::decode(&self.data[*data_start + start..*data_start + end], *num_genomes)
+            }
         }
     }
 
@@ -141,6 +166,7 @@ impl ColorIndex {
         match &self.inner {
             ColorIndexInner::V1 { num_unitigs, .. } => *num_unitigs,
             ColorIndexInner::V2 { num_unitigs, .. } => *num_unitigs,
+            ColorIndexInner::V3 { num_unitigs, .. } => *num_unitigs,
         }
     }
 
@@ -148,6 +174,7 @@ impl ColorIndex {
         match &self.inner {
             ColorIndexInner::V1 { num_genomes, .. } => *num_genomes,
             ColorIndexInner::V2 { num_genomes, .. } => *num_genomes,
+            ColorIndexInner::V3 { num_genomes, .. } => *num_genomes,
         }
     }
 
@@ -191,7 +218,9 @@ pub fn build_color_index(color_file: &Path, output_dir: &Path, num_genomes: usiz
         all_bitmaps[id as usize] = bitmap;
     }
 
-    write_color_index_v1(&all_bitmaps, output_dir, num_genomes)
+    let size = write_color_index_v3(&all_bitmaps, output_dir, num_genomes)?;
+    log::info!("Colour index v3 (adaptive codec): {} unitigs, {:.1} MB", all_bitmaps.len(), size as f64 / 1_048_576.0);
+    Ok(())
 }
 
 fn write_color_index_v1(
@@ -364,6 +393,7 @@ pub fn load_color_index(index_dir: &Path) -> Result<ColorIndex> {
     match (magic, version) {
         (m, 1) if m == COLOR_INDEX_MAGIC_V1 => load_v1(mmap),
         (m, 2) if m == COLOR_INDEX_MAGIC_V2 => load_v2(mmap),
+        (m, 3) if m == COLOR_INDEX_MAGIC_V1 => load_v3(mmap),
         _ => bail!(
             "colors.drgn: unrecognised magic {:#010x} / version {}",
             magic,
@@ -390,6 +420,65 @@ fn load_v1(mmap: memmap2::Mmap) -> Result<ColorIndex> {
             data_start,
         },
     })
+}
+
+fn load_v3(mmap: memmap2::Mmap) -> Result<ColorIndex> {
+    // v3 reuses the 24-byte v1 header layout (magic, version, num_unitigs,
+    // num_genomes), then an (num_unitigs+1) u64 offset table, then the
+    // codec-encoded payloads.
+    let header: ColorIndexHeaderV1 = bincode::deserialize(&mmap[..24])?;
+    let header_size = 24usize;
+    let offsets_start = header_size;
+    let data_start = offsets_start + (header.num_unitigs as usize + 1) * 8;
+    Ok(ColorIndex {
+        data: mmap,
+        inner: ColorIndexInner::V3 {
+            num_unitigs: header.num_unitigs,
+            num_genomes: header.num_genomes,
+            offsets_start,
+            data_start,
+        },
+    })
+}
+
+/// Write a v3 colours file: one `color_codec`-encoded set per unitig, with an
+/// offset table for random access. Unlike v2 there is no shared pool and no
+/// 4 GB limit — each set is encoded independently — and unlike v1 the payload
+/// is the smallest of a sparse/dense/complement encoding rather than a
+/// RoaringBitmap, which for a few-thousand-genome universe is several times
+/// smaller.
+pub fn write_color_index_v3(
+    bitmaps: &[RoaringBitmap],
+    output_dir: &Path,
+    num_genomes: usize,
+) -> Result<u64> {
+    let num_unitigs = bitmaps.len();
+    let index_path = output_dir.join("colors.drgn");
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(&index_path)?);
+
+    let header = ColorIndexHeaderV1 {
+        magic: COLOR_INDEX_MAGIC_V1,
+        version: COLOR_INDEX_VERSION_V3,
+        num_unitigs: num_unitigs as u64,
+        num_genomes: num_genomes as u64,
+    };
+    writer.write_all(&bincode::serialize(&header)?)?;
+
+    let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(num_unitigs);
+    for bm in bitmaps {
+        payloads.push(crate::index::color_codec::encode(bm, num_genomes as u64)?);
+    }
+    let mut cum = 0u64;
+    for pl in &payloads {
+        writer.write_all(&cum.to_le_bytes())?;
+        cum += pl.len() as u64;
+    }
+    writer.write_all(&cum.to_le_bytes())?;
+    for pl in &payloads {
+        writer.write_all(pl)?;
+    }
+    writer.flush()?;
+    Ok(std::fs::metadata(&index_path)?.len())
 }
 
 fn load_v2(mmap: memmap2::Mmap) -> Result<ColorIndex> {

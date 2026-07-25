@@ -285,75 +285,16 @@ pub fn build_color_drgn_direct(
     // the file by the ratio of unitigs to distinct sets. v2 keeps one copy of
     // each distinct set in a pool and gives each unitig a 4-byte set id.
     //
-    // v2 addresses its pool with u32 offsets, so it cannot represent more than
-    // 4 GB of pool data; the writer reports that case and we fall back to the
-    // v1 layout, which has no such limit.
+    // Write the v3 adaptive-codec layout. Each unitig's colour set is encoded
+    // as the smallest of a sparse/dense/complement form; for a universe of a
+    // few thousand genomes that is several times smaller than the RoaringBitmap
+    // v1 wrote, and unlike v2's shared pool it has no 4 GB limit and needs no
+    // fallback (deduplication does not help — colour sets in a fragmented graph
+    // are nearly all distinct).
     let num_genomes = header.colors_count as usize;
-    match crate::index::color::write_color_index_v2(&bitmaps, output_dir, num_genomes) {
-        Ok(stats) => {
-            log::info!(
-                "  colors.drgn v2: {} unitigs -> {} distinct sets ({:.1}x dedup), {:.1} MB",
-                stats.num_unitigs,
-                stats.num_sets,
-                stats.num_unitigs as f64 / stats.num_sets.max(1) as f64,
-                stats.on_disk_bytes as f64 / 1_048_576.0,
-            );
-            return Ok(header);
-        }
-        Err(e) => {
-            log::warn!("  v2 colour index unavailable ({e}); falling back to v1");
-        }
-    }
-
-
-    // Serialize to on-disk format (matches color::build_color_index layout)
-    let num_unitigs = bitmaps.len();
-    let num_genomes = header.colors_count as usize;
-    let index_path = output_dir.join("colors.drgn");
-    let mut writer = std::io::BufWriter::new(std::fs::File::create(&index_path)?);
-
-    // Header (bincode: magic u32, version u32, num_unitigs u64, num_genomes u64 = 24 bytes)
-    #[derive(serde::Serialize)]
-    struct CiHdr {
-        magic: u32,
-        version: u32,
-        num_unitigs: u64,
-        num_genomes: u64,
-    }
-    let hdr = CiHdr {
-        magic: 0x4452_474E, // "DRGN"
-        version: 1,
-        num_unitigs: num_unitigs as u64,
-        num_genomes: num_genomes as u64,
-    };
-    let hdr_bytes = bincode::serialize(&hdr)?;
-    writer.write_all(&hdr_bytes)?;
-
-    // Serialize bitmaps to compute offsets
-    let mut bitmap_data: Vec<Vec<u8>> = Vec::with_capacity(num_unitigs);
-    for bm in &bitmaps {
-        let mut buf = Vec::new();
-        bm.serialize_into(&mut buf)?;
-        bitmap_data.push(buf);
-    }
-
-    // Offset table
-    let mut cumulative_offset = 0u64;
-    for data in &bitmap_data {
-        writer.write_all(&cumulative_offset.to_le_bytes())?;
-        cumulative_offset += data.len() as u64;
-    }
-    writer.write_all(&cumulative_offset.to_le_bytes())?;
-
-    // Bitmap data
-    for data in &bitmap_data {
-        writer.write_all(data)?;
-    }
-
-    let size = std::fs::metadata(&index_path)?.len();
-    log::info!("  colors.drgn written: {} unitigs, {:.1} MB",
-        num_unitigs, size as f64 / 1_048_576.0);
-
+    let size = crate::index::color::write_color_index_v3(&bitmaps, output_dir, num_genomes)?;
+    log::info!("  colors.drgn v3 (adaptive codec): {} unitigs, {:.1} MB",
+        bitmaps.len(), size as f64 / 1_048_576.0);
     Ok(header)
 }
 
