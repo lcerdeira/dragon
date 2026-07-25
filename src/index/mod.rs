@@ -9,6 +9,7 @@ pub mod paths;
 pub mod paths_v2;
 pub mod paths_v3;
 pub mod paths_v4;
+pub mod paths_v5;
 pub mod specificity;
 pub mod unitig;
 pub mod update;
