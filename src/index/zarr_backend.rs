@@ -761,65 +761,6 @@ impl ZarrColorIndex {
         Ok(RoaringBitmap::deserialize_from(bytes.as_slice())?)
     }
 
-    /// Decode every unitig's colour bitmap in a single sequential pass.
-    ///
-    /// `get_colors` issues one subset read per unitig, and because
-    /// `/colors/bitmaps` is chunked and Zstd-compressed, each read
-    /// decompresses whole chunks. Calling it in a loop over N unitigs
-    /// therefore re-decompresses the same chunks O(N) times — on a
-    /// 531k-unitig store that alone accounted for ~97% of `search-zarr`
-    /// start-up. This walks the array once in large windows, so each
-    /// compressed chunk is touched once.
-    ///
-    /// Peak extra memory is one window plus the returned bitmaps (which the
-    /// caller was already materialising).
-    pub fn load_all_colors(&self) -> Result<Vec<RoaringBitmap>> {
-        const WINDOW: u64 = 8 * 1_048_576;
-
-        let n = self.num_unitigs;
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-
-        let all = ArraySubset::new_with_ranges(&[0..n + 1]);
-        let offs: Vec<u64> = self
-            .offsets
-            .retrieve_array_subset(&all)
-            .context("read /colors/offsets")?;
-
-        let total = *offs.last().unwrap_or(&0);
-        let mut out = Vec::with_capacity(n as usize);
-        // Bytes currently buffered: `buf` holds [win_start, win_start+buf.len()).
-        let mut buf: Vec<u8> = Vec::new();
-        let mut win_start: u64 = 0;
-
-        for uid in 0..n as usize {
-            let (start, end) = (offs[uid], offs[uid + 1]);
-            if end <= start {
-                out.push(RoaringBitmap::new());
-                continue;
-            }
-            let buffered = win_start..win_start + buf.len() as u64;
-            if !(buffered.contains(&start) && end <= buffered.end) {
-                // A single bitmap can exceed WINDOW, so never fetch less than
-                // this unitig needs.
-                let len = WINDOW.max(end - start).min(total - start);
-                let subset = ArraySubset::new_with_ranges(&[start..start + len]);
-                buf = self
-                    .bitmaps
-                    .retrieve_array_subset(&subset)
-                    .with_context(|| format!("read /colors/bitmaps [{start}, {})", start + len))?;
-                win_start = start;
-            }
-            let lo = (start - win_start) as usize;
-            let hi = (end - win_start) as usize;
-            out.push(
-                RoaringBitmap::deserialize_from(&buf[lo..hi])
-                    .with_context(|| format!("deserialise colour bitmap for unitig {uid}"))?,
-            );
-        }
-        Ok(out)
-    }
 
     pub fn num_unitigs(&self) -> u64 { self.num_unitigs }
     pub fn num_genomes(&self) -> u64 { self.num_genomes }
@@ -1117,25 +1058,6 @@ mod tests {
     /// `load_all_colors` is a pure optimisation of a `get_colors` loop — it
     /// exists because the per-unitig form re-decompresses each Zstd chunk
     /// once per unitig inside it. It must agree bitmap-for-bitmap.
-    #[test]
-    fn load_all_colors_matches_get_colors() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let idx = build_tiny_index(tmp.path(), 5)?;
-        let zarr = tmp.path().join("store.zarr");
-        export_to_zarr(&idx, &zarr)?;
-
-        let colors = ZarrColorIndex::open(&zarr)?;
-        let bulk = colors.load_all_colors()?;
-        assert_eq!(bulk.len() as u64, colors.num_unitigs());
-        for uid in 0..colors.num_unitigs() {
-            assert_eq!(
-                bulk[uid as usize],
-                colors.get_colors(uid as u32)?,
-                "colour bitmap mismatch for unitig {uid}"
-            );
-        }
-        Ok(())
-    }
 
     /// Build a minimal but complete index dir (fm + colors + v2 paths.bin)
     /// over `n_genomes` synthetic genomes. Returns the index dir.
