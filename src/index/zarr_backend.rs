@@ -564,6 +564,66 @@ impl ZarrColorIndex {
         Ok(Self { offsets, bitmaps, num_unitigs, num_genomes })
     }
 
+    /// Decode every unitig's colour bitmap in a single sequential pass.
+    ///
+    /// `get_colors` issues one subset read per unitig, and because
+    /// `/colors/bitmaps` is chunked and Zstd-compressed, each read
+    /// decompresses whole chunks. Calling it in a loop over N unitigs
+    /// therefore re-decompresses the same chunks O(N) times — on a
+    /// 531k-unitig store that alone accounted for ~97% of `search-zarr`
+    /// start-up. This walks the array once in large windows, so each
+    /// compressed chunk is touched once.
+    ///
+    /// Peak extra memory is one window plus the returned bitmaps (which the
+    /// caller was already materialising).
+    pub fn load_all_colors(&self) -> Result<Vec<RoaringBitmap>> {
+        const WINDOW: u64 = 8 * 1_048_576;
+
+        let n = self.num_unitigs;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let all = ArraySubset::new_with_ranges(&[0..n + 1]);
+        let offs: Vec<u64> = self
+            .offsets
+            .retrieve_array_subset(&all)
+            .context("read /colors/offsets")?;
+
+        let total = *offs.last().unwrap_or(&0);
+        let mut out = Vec::with_capacity(n as usize);
+        // Bytes currently buffered: `buf` holds [win_start, win_start+buf.len()).
+        let mut buf: Vec<u8> = Vec::new();
+        let mut win_start: u64 = 0;
+
+        for uid in 0..n as usize {
+            let (start, end) = (offs[uid], offs[uid + 1]);
+            if end <= start {
+                out.push(RoaringBitmap::new());
+                continue;
+            }
+            let buffered = win_start..win_start + buf.len() as u64;
+            if !(buffered.contains(&start) && end <= buffered.end) {
+                // A single bitmap can exceed WINDOW, so never fetch less than
+                // this unitig needs.
+                let len = WINDOW.max(end - start).min(total - start);
+                let subset = ArraySubset::new_with_ranges(&[start..start + len]);
+                buf = self
+                    .bitmaps
+                    .retrieve_array_subset(&subset)
+                    .with_context(|| format!("read /colors/bitmaps [{start}, {})", start + len))?;
+                win_start = start;
+            }
+            let lo = (start - win_start) as usize;
+            let hi = (end - win_start) as usize;
+            out.push(
+                RoaringBitmap::deserialize_from(&buf[lo..hi])
+                    .with_context(|| format!("deserialise colour bitmap for unitig {uid}"))?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn get_colors(&self, unitig_id: u32) -> Result<RoaringBitmap> {
         let uid = unitig_id as u64;
         if uid >= self.num_unitigs {
@@ -700,6 +760,47 @@ mod tests {
     use super::*;
     use crate::index::fm::build_fm_index;
     use crate::index::unitig::UnitigSet;
+
+    /// `load_all_colors` is a pure optimisation of a `get_colors` loop — it
+    /// exists because the per-unitig form re-decompresses each Zstd chunk
+    /// once per unitig inside it. It must agree bitmap-for-bitmap with the
+    /// per-unitig path, or the fast path would silently return wrong colours.
+    #[test]
+    fn load_all_colors_matches_get_colors() -> Result<()> {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let tmp = tempfile::tempdir()?;
+        let idx_dir = tmp.path().join("idx");
+        std::fs::create_dir_all(&idx_dir)?;
+
+        // Two unitigs, each coloured with genome 0 (mirrors export_roundtrip_smoke).
+        let text = b"ACGTACGT$TTGGCCAA$".to_vec();
+        let lengths = [8u64, 8];
+        let unitigs = UnitigSet::from_fm_text(&text, &lengths);
+        build_fm_index(&unitigs, &idx_dir)?;
+        std::fs::write(idx_dir.join("colors.tsv"), "0\t0\n1\t0\n")?;
+        crate::index::color::build_color_index(&idx_dir.join("colors.tsv"), &idx_dir, 1)?;
+        let g_dir = tmp.path().join("genomes");
+        std::fs::create_dir_all(&g_dir)?;
+        std::fs::write(g_dir.join("g.fa"), b">g\nACGTACGTACGTACGTACGTACGTACGTACGTACGT\n")?;
+        crate::index::paths::build_path_index(&g_dir, &unitigs, &idx_dir, 31)?;
+
+        let zarr = tmp.path().join("store.zarr");
+        export_to_zarr(&idx_dir, &zarr)?;
+
+        let colors = ZarrColorIndex::open(&zarr)?;
+        let bulk = colors.load_all_colors()?;
+        let nu = colors.num_unitigs() as u32;
+        assert_eq!(bulk.len() as u32, nu, "one bitmap per unitig");
+        for u in 0..nu {
+            assert_eq!(
+                bulk[u as usize],
+                colors.get_colors(u)?,
+                "load_all_colors disagrees with get_colors at unitig {u}"
+            );
+        }
+        Ok(())
+    }
 
     /// Round-trip: build a tiny in-memory FM-index, export to Zarr, verify
     /// that the arrays readable by zarrs contain the same bytes.
