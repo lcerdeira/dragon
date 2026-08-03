@@ -125,6 +125,10 @@ pub struct Marker {
     pub coord_start: i64,
     /// The reference coding (or non-coding) sequence — Dragon's query.
     pub ref_cds: String,
+    /// Translation table for this marker, stamped from the catalogue's
+    /// `translation_table` when the file is parsed. Not written per marker.
+    #[serde(default, skip)]
+    pub translation_table: crate::typing::genetic_code::TransTable,
     /// Resistance rules for this marker.
     #[serde(default, rename = "rule")]
     pub rules: Vec<Rule>,
@@ -180,6 +184,16 @@ pub struct Catalogue {
     pub catalogue_version: Option<String>,
     #[serde(default)]
     pub reference: Option<String>,
+    /// NCBI translation table for this organism's coding markers.
+    ///
+    /// Defaults to 11 (bacterial). Mollicutes — *Mycoplasma*, *Mycoplasmoides*,
+    /// *Ureaplasma* — MUST declare `translation_table = "4"`, where `TGA` is
+    /// tryptophan rather than a stop. Getting this wrong is not cosmetic: it
+    /// mistranslates every internal `TGA` as a premature stop, which both
+    /// corrupts nearby codon calls and can fire `nonsense` loss-of-function
+    /// rules on a perfectly intact gene.
+    #[serde(default)]
+    pub translation_table: crate::typing::genetic_code::TransTable,
     #[serde(default, rename = "marker")]
     pub markers: Vec<Marker>,
     #[serde(default, rename = "barcode")]
@@ -191,7 +205,22 @@ pub struct Catalogue {
 impl Catalogue {
     /// Parse a catalogue from a TOML string.
     pub fn from_toml_str(s: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(s)
+        let mut cat: Self = toml::from_str(s)?;
+        for m in &mut cat.markers {
+            // Push the organism-wide translation table down onto every marker,
+            // so the codon caller can read it without threading the catalogue
+            // through.
+            m.translation_table = cat.translation_table;
+            // Strip whitespace from the reference sequence. A long CDS is
+            // naturally written as a wrapped TOML multi-line string, which
+            // preserves its newlines — leaving them in would shift every rule
+            // position downstream of the first line break and silently produce
+            // wrong calls (observed as `D83I` where `S83I` was expected).
+            if m.ref_cds.bytes().any(|b| b.is_ascii_whitespace()) {
+                m.ref_cds.retain(|c| !c.is_whitespace());
+            }
+        }
+        Ok(cat)
     }
 
     /// Load a catalogue from a `.toml` file.

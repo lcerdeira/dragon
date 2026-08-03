@@ -262,7 +262,8 @@ pub fn type_marker_with(
                     ..d.clone()
                 })
                 .collect();
-            let mut aa = variant::codon_changes(framed, &shifted);
+            let mut aa =
+                variant::codon_changes_with(framed, &shifted, marker.translation_table);
             // A frameshift invalidates codon numbering downstream of it, so any
             // amino-acid "change" past that point is an artefact of translating
             // out of frame — drop those rather than report them. (Observed in
@@ -270,7 +271,12 @@ pub fn type_marker_with(
             // codons of gyrA, including a spurious change to the stop codon.)
             // Computed from the aligned strings so the global alignment's
             // reference-padding gaps are not mistaken for a frameshift.
-            if let Some(fs_pos) = variant::frameshift_start_aligned(ref_aln, sample_aln) {
+            // Use the stricter out-of-frame test: only suppress when the frame
+            // break actually garbles the downstream. A cosmetic 1 bp WFA indel
+            // leaves the reference-anchored codons past it valid, so their
+            // calls (e.g. Spike D614G) must survive. `frameshift_start_aligned`
+            // (used below for the `*_fs` LoF rules) stays broader on purpose.
+            if let Some(fs_pos) = variant::out_of_frame_start_aligned(ref_aln, sample_aln) {
                 let fs_codon = fs_pos.saturating_sub(marker.frame) / 3 + 1;
                 aa.retain(|c| c.codon <= fs_codon);
             }
@@ -487,6 +493,51 @@ parent = "2"
         assert!(
             t.aa_changes.iter().all(|c| c.codon <= 2),
             "no aa calls past the frameshift codon, got {:?}",
+            t.aa_changes.iter().map(|c| c.short()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cosmetic_insertion_does_not_suppress_a_real_downstream_call() {
+        // REGRESSION (SARS-CoV-2 Gamma/Delta): WFA sometimes represents a
+        // locally divergent stretch as a lone 1 bp insertion in the sample. The
+        // frame past it still matches the in-frame reference, so a real
+        // downstream substitution (here codon 15) must STILL be called — the
+        // old blanket frameshift-suppression dropped every call past the 1I,
+        // collapsing Gamma recovery to 53%.
+        let cat = Catalogue::from_toml_str(
+            r#"
+schema_version = 0
+organism = "T"
+
+[[marker]]
+name = "S"
+kind = "cds"
+ref_cds = "ATGAAATCTGGGCCCTTTAAAGGGCCCGGGTTTAAACCCGGGTTTAAACCCGGGTTTTAA"
+"#,
+        )
+        .unwrap();
+        let m = cat.marker("S").unwrap();
+        // Build the aligned pair: a cosmetic 1 bp insertion after codon 4 and a
+        // genuine substitution at reference codon 15; everything else matches.
+        let cds: &[u8] = b"ATGAAATCTGGGCCCTTTAAAGGGCCCGGGTTTAAACCCGGGTTTAAACCCGGGTTTTAA";
+        let (mut ra, mut sa) = (Vec::new(), Vec::new());
+        for (i, &b) in cds.iter().enumerate() {
+            if i == 12 {
+                ra.push(b'-');
+                sa.push(b'A'); // inserted base in sample (cosmetic 1I)
+            }
+            ra.push(b);
+            sa.push(if i == 44 {
+                if b == b'T' { b'A' } else { b'T' }
+            } else {
+                b
+            });
+        }
+        let t = type_marker(m, &ra, &sa);
+        assert!(
+            t.aa_changes.iter().any(|c| c.codon == 15),
+            "a real substitution downstream of a cosmetic 1I must survive, got {:?}",
             t.aa_changes.iter().map(|c| c.short()).collect::<Vec<_>>()
         );
     }

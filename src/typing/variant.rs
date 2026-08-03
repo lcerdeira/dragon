@@ -16,7 +16,7 @@
 //! surfaced at nucleotide level with an in-frame / frameshift flag; downstream
 //! protein renumbering across an indel is intentionally out of scope here.
 
-use super::genetic_code::{aa1_to_aa3, translate_codon};
+use super::genetic_code::{aa1_to_aa3, translate_codon, translate_codon_with, TransTable};
 
 /// The kind of a single nucleotide-level difference of the sample relative to
 /// the reference CDS.
@@ -326,6 +326,87 @@ pub fn frameshift_start_aligned(ref_aln: &[u8], sample_aln: &[u8]) -> Option<usi
     None
 }
 
+/// Reference position past which amino-acid *substitution* calls must be
+/// dropped because the reading frame is genuinely broken there.
+///
+/// This is deliberately stricter than [`frameshift_start_aligned`]. That
+/// function answers "is there a net non-multiple-of-three indel?" — the right
+/// question for the `*_fs` loss-of-function rules, which fire on any real
+/// frame-breaking indel regardless of what the downstream looks like. But
+/// suppressing *reference-anchored substitution* calls is a different question:
+/// because codons are numbered by the REFERENCE (query) position, a lone 1 bp
+/// insertion in the sample — the kind WFA introduces to represent a locally
+/// divergent stretch more cheaply than substitutions — does NOT invalidate the
+/// downstream reference codon numbering; the sample still aligns to the
+/// in-frame reference at high identity, and calls like D614G past it are real.
+/// Only a genuine frame break, which garbles the downstream nucleotides against
+/// the reference (~3-in-4 mismatch), should suppress those calls.
+///
+/// Regression: real Gamma/Delta SARS-CoV-2 genomes lost every Spike call past
+/// codon ~137 because a cosmetic 1I was treated as a frameshift (Gamma recovery
+/// 53%). See docs/design/BUG-path-reconstruction-similar-genomes.md.
+pub fn out_of_frame_start_aligned(ref_aln: &[u8], sample_aln: &[u8]) -> Option<usize> {
+    let mut balance: i64 = 0;
+    for run in indel_runs(ref_aln, sample_aln) {
+        if !run.biological {
+            continue;
+        }
+        balance += if run.is_del { -(run.len as i64) } else { run.len as i64 };
+        if balance.rem_euclid(3) != 0 && downstream_is_garbled(ref_aln, sample_aln, run.start_ref_pos) {
+            return Some(run.start_ref_pos);
+        }
+    }
+    None
+}
+
+/// Fraction of aligned (both-base) columns that mismatch, over a short window
+/// beginning at reference position `from_ref_pos`. A genuine frameshift shifts
+/// the reading frame so the sample nucleotides disagree with the reference at
+/// ~75% of positions; a cosmetic alignment indel leaves this near zero.
+fn downstream_mismatch_fraction(ref_aln: &[u8], sample_aln: &[u8], from_ref_pos: usize) -> f64 {
+    // Look only just past the break so a later compensating indel or a clean
+    // tail cannot dilute a genuine garble signal.
+    const WINDOW_COLS: usize = 90; // ~30 codons
+    let n = ref_aln.len().min(sample_aln.len());
+    let mut ref_pos = 0usize;
+    let mut both = 0usize;
+    let mut mism = 0usize;
+    for i in 0..n {
+        let r = ref_aln[i];
+        let s = sample_aln[i];
+        let is_both = r != b'-' && s != b'-';
+        if ref_pos >= from_ref_pos && is_both {
+            both += 1;
+            if r != s {
+                mism += 1;
+            }
+            if both >= WINDOW_COLS {
+                break;
+            }
+        }
+        if r != b'-' {
+            ref_pos += 1;
+        }
+    }
+    if both == 0 {
+        // Nothing aligned downstream (indel at the very end): treat as garbled
+        // so a true terminal frameshift is not silently accepted.
+        return 1.0;
+    }
+    mism as f64 / both as f64
+}
+
+/// Whether the alignment downstream of `from_ref_pos` looks frame-broken
+/// (dense mismatches) rather than cosmetically shifted by a spurious indel.
+fn downstream_is_garbled(ref_aln: &[u8], sample_aln: &[u8], from_ref_pos: usize) -> bool {
+    downstream_mismatch_fraction(ref_aln, sample_aln, from_ref_pos) >= FRAMESHIFT_GARBLE_MIN_MISMATCH
+}
+
+/// Minimum downstream mismatch fraction for a net frame imbalance to count as a
+/// true frameshift. A real frameshift garbles ~75% of downstream nucleotides;
+/// a cosmetic WFA 1 bp indel leaves ~0%. 0.30 sits safely between the two.
+pub const FRAMESHIFT_GARBLE_MIN_MISMATCH: f64 = 0.30;
+
 /// One contiguous gap run in an alignment.
 #[derive(Debug, Clone, Copy)]
 pub struct IndelRun {
@@ -428,6 +509,17 @@ pub const MAX_FRAMESHIFT_RUN: usize = 12;
 /// hit resolves to a single amino-acid change (the correct behaviour for, e.g.,
 /// two SNVs in one codon).
 pub fn codon_changes(ref_cds: &[u8], subs: &[NucDiff]) -> Vec<AaChange> {
+    codon_changes_with(ref_cds, subs, TransTable::default())
+}
+
+/// As [`codon_changes`], reading codons with an explicit translation table.
+/// Mollicutes (*Mycoplasma*, *Ureaplasma*) need [`TransTable::Mollicute`],
+/// where `TGA` is tryptophan rather than a stop.
+pub fn codon_changes_with(
+    ref_cds: &[u8],
+    subs: &[NucDiff],
+    table: TransTable,
+) -> Vec<AaChange> {
     use std::collections::BTreeMap;
     // Group substitutions by codon index (0-based).
     let mut by_codon: BTreeMap<usize, Vec<&NucDiff>> = BTreeMap::new();
@@ -450,8 +542,8 @@ pub fn codon_changes(ref_cds: &[u8], subs: &[NucDiff]) -> Vec<AaChange> {
             let offset = d.ref_pos - start;
             alt_codon[offset] = d.alt_base;
         }
-        let ref_aa = translate_codon(ref_codon);
-        let alt_aa = translate_codon(&alt_codon);
+        let ref_aa = translate_codon_with(ref_codon, table);
+        let alt_aa = translate_codon_with(&alt_codon, table);
         if ref_aa != alt_aa {
             changes.push(AaChange {
                 codon: codon_idx + 1,
@@ -595,6 +687,82 @@ mod tests {
         let diffs = diff_aligned(refa, sam);
         assert!(indel_events(&diffs, 3).is_empty()); // below threshold
         assert_eq!(indel_events(&diffs, 1).len(), 1); // above threshold
+    }
+
+    /// 20-codon reference; sample equals it but for ONE inserted base after
+    /// codon 4 (a cosmetic WFA 1I) plus a real substitution in codon 15. The
+    /// downstream stays in-frame vs the reference.
+    fn aln_with_cosmetic_insertion() -> (Vec<u8>, Vec<u8>) {
+        let cds: &[u8] = b"ATGAAATCTGGGCCCTTTAAAGGGCCCGGGTTTAAACCCGGGTTTAAACCCGGGTTTTAA";
+        let (mut ra, mut sa) = (Vec::new(), Vec::new());
+        for (i, &b) in cds.iter().enumerate() {
+            if i == 12 {
+                ra.push(b'-'); // sample carries an inserted base here
+                sa.push(b'A');
+            }
+            ra.push(b);
+            // a genuine downstream substitution at ref index 44 (codon 15)
+            sa.push(if i == 44 {
+                if b == b'T' { b'A' } else { b'T' }
+            } else {
+                b
+            });
+        }
+        (ra, sa)
+    }
+
+    /// Same reference, but a 1 bp deletion after codon 3 with a genuinely
+    /// frame-shifted (dense-mismatch) downstream — a real frameshift.
+    fn aln_with_real_frameshift() -> (Vec<u8>, Vec<u8>) {
+        let cds: &[u8] = b"ATGAAATCTGGGCCCTTTAAAGGGCCCGGGTTTAAACCCGGGTTTAAACCCGGGTTTTAA";
+        let (mut ra, mut sa) = (Vec::new(), Vec::new());
+        for (i, &b) in cds.iter().enumerate() {
+            ra.push(b);
+            if i == 9 {
+                sa.push(b'-'); // deletion in sample
+            } else if i > 9 {
+                sa.push(match b {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                });
+            } else {
+                sa.push(b);
+            }
+        }
+        (ra, sa)
+    }
+
+    #[test]
+    fn cosmetic_insertion_does_not_suppress_downstream_calls() {
+        // A lone 1 bp insertion whose downstream still matches the in-frame
+        // reference must NOT force downstream substitution calls to be dropped
+        // (the real SARS-CoV-2 Gamma/Delta recovery regression). The LoF-facing
+        // `frameshift_start_aligned` may still flag the net imbalance; it is the
+        // *suppression* test `out_of_frame_start_aligned` that must stay quiet.
+        let (ra, sa) = aln_with_cosmetic_insertion();
+        assert_eq!(ra.len(), sa.len());
+        assert_eq!(
+            out_of_frame_start_aligned(&ra, &sa),
+            None,
+            "cosmetic 1I with in-frame downstream must not suppress calls"
+        );
+    }
+
+    #[test]
+    fn real_frameshift_with_garbled_downstream_suppresses_and_is_flagged() {
+        // A genuine frame break (dense downstream mismatches) must both suppress
+        // downstream calls AND be flagged for the `*_fs` loss-of-function rules.
+        let (ra, sa) = aln_with_real_frameshift();
+        assert_eq!(ra.len(), sa.len());
+        assert_eq!(
+            out_of_frame_start_aligned(&ra, &sa),
+            Some(9),
+            "a real frameshift with garbled downstream must suppress"
+        );
+        assert_eq!(frameshift_start_aligned(&ra, &sa), Some(9));
+        assert_eq!(indel_effect_aligned(&ra, &sa), IndelEffect::Frameshift);
     }
 
     #[test]

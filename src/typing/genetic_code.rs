@@ -8,6 +8,47 @@
 //! codon by its literal amino acid and leave start-codon reassignment to the
 //! (rare) caller that needs it.
 
+/// Which NCBI translation table to read codons with.
+///
+/// This is not a detail that can be defaulted away for every organism.
+/// *Mycoplasma*, *Mycoplasmoides*, *Ureaplasma* and the rest of the Mollicutes
+/// use **table 4**, in which `TGA` encodes tryptophan rather than terminating
+/// the protein. Reading such a gene with table 11 mistranslates every internal
+/// `TGA` as a stop — which is not academic here: *M. genitalium* `parC` carries
+/// internal `TGA` codons at positions 96 and 100, four and thirteen codons
+/// downstream of the QRDR residues S83 and D87 that the fluoroquinolone rules
+/// depend on. Under the wrong table those codons read as nonsense, which would
+/// both mis-call variants there and spuriously fire `nonsense` loss-of-function
+/// rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum TransTable {
+    /// NCBI table 11 — bacterial/archaeal/plastid. `TGA` = stop.
+    #[default]
+    #[serde(rename = "11")]
+    Bacterial,
+    /// NCBI table 4 — Mollicutes (*Mycoplasma*/*Ureaplasma*), and also
+    /// yeast/protozoan mitochondria. `TGA` = tryptophan.
+    #[serde(rename = "4")]
+    Mollicute,
+}
+
+/// Translate a 3-base codon (case-insensitive, ACGT) to its one-letter amino
+/// acid under the given table. Returns `'*'` for a stop codon and `'X'` for any
+/// codon containing a non-ACGT base (e.g. an `N` or a gap that leaked through).
+pub fn translate_codon_with(codon: &[u8], table: TransTable) -> char {
+    let aa = translate_codon(codon);
+    // Table 4 differs from table 11 at exactly one internal codon: TGA, which
+    // encodes Trp instead of terminating. Everything else is identical, so the
+    // shared table above stays the single source of truth.
+    if table == TransTable::Mollicute && aa == '*' && codon.len() == 3 {
+        let up: Vec<u8> = codon.iter().map(|b| b.to_ascii_uppercase()).collect();
+        if up == b"TGA" || up == b"UGA" {
+            return 'W';
+        }
+    }
+    aa
+}
+
 /// Translate a 3-base codon (case-insensitive, ACGT) to its one-letter amino
 /// acid. Returns `'*'` for a stop codon and `'X'` for any codon containing a
 /// non-ACGT base (e.g. an `N` or a gap that leaked through).

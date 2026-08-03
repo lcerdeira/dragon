@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -11,6 +11,24 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+/// CLI spelling of [`dragon::index::metadata::InputMode`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliInputMode {
+    Assembly,
+    Amplicon,
+    Clinical,
+}
+
+impl From<CliInputMode> for dragon::index::metadata::InputMode {
+    fn from(m: CliInputMode) -> Self {
+        match m {
+            CliInputMode::Assembly => dragon::index::metadata::InputMode::Assembly,
+            CliInputMode::Amplicon => dragon::index::metadata::InputMode::Amplicon,
+            CliInputMode::Clinical => dragon::index::metadata::InputMode::Clinical,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -45,6 +63,29 @@ enum Commands {
         /// Each batch is built separately and merged as an overlay for unified querying.
         #[arg(long)]
         auto: bool,
+
+        /// What the input sequence is. This is a correctness setting, not a
+        /// tuning knob: it decides whether `dragon type` may read a catalogued
+        /// gene's ABSENCE as a deletion (and therefore as resistance).
+        ///
+        ///   assembly — whole-genome assemblies. A gene that fails to align is
+        ///              genuinely deleted, so deletion rules apply.
+        ///   amplicon — targeted panel. A gene not in the panel is silent but
+        ///              not deleted; absence-based rules are withheld.
+        ///   clinical — reads from a clinical/metagenomic specimen, where the
+        ///              organism may be a small fraction of the sample and a
+        ///              gene may simply be uncovered; absence is withheld too.
+        ///
+        /// Also sets the default --min-abundance (1 / 3 / 2 respectively).
+        #[arg(long, value_enum, default_value = "assembly")]
+        input_mode: CliInputMode,
+
+        /// Minimum k-mer multiplicity (GGCAT -s), overriding the default implied
+        /// by --input-mode. Higher values drop sequencing-error k-mers; too high
+        /// also drops a genuinely low-coverage target, which is the real risk on
+        /// low-biomass clinical specimens.
+        #[arg(long)]
+        min_abundance: Option<usize>,
     },
 
     /// Search query sequences against a Dragon index
@@ -501,10 +542,26 @@ fn main() -> Result<()> {
             low_memory,
             max_ram,
             auto,
+            input_mode,
+            min_abundance,
         } => {
+            let mode: dragon::index::metadata::InputMode = input_mode.into();
+            // An explicit --min-abundance wins; otherwise take the default the
+            // input kind implies.
+            let min_abundance = min_abundance.unwrap_or_else(|| mode.default_min_abundance());
             log::info!("Dragon index construction");
             log::info!("Input: {:?}", input);
             log::info!("Output: {:?}", output);
+            log::info!(
+                "Input mode: {} (min-abundance {}){}",
+                mode.as_str(),
+                min_abundance,
+                if mode.absence_is_evidence() {
+                    ""
+                } else {
+                    " — marker absence will be reported as NOT ASSESSED, not as deletion"
+                }
+            );
 
             let max_ram_bytes = if low_memory || auto {
                 log::info!(
@@ -520,7 +577,9 @@ fn main() -> Result<()> {
                 log::info!("Auto-batching enabled: will split large collections if needed");
                 dragon::index::auto_batch::build_index_auto(&input, &output, kmer_size, threads, max_ram_bytes)?;
             } else {
-                dragon::index::build_index_with_options(&input, &output, kmer_size, threads, max_ram_bytes)?;
+                dragon::index::build_index_full(
+                    &input, &output, kmer_size, threads, max_ram_bytes, min_abundance, mode,
+                )?;
             }
         }
 
@@ -879,7 +938,40 @@ fn main() -> Result<()> {
                 }
             }
             let _ = std::fs::remove_file(&query_path);
-            let report = dragon::typing::report::build_report(&records, &ctx.catalogue);
+            // The input mode is a property of how the index was BUILT, so it is
+            // read back from the index rather than re-asked here — the user
+            // cannot forget it at typing time, and an amplicon index can never
+            // silently yield deletion calls. Shards are assumed homogeneous; a
+            // mismatch is reported rather than silently resolved.
+            let input_mode = dragon::index::metadata::load_metadata(&index)
+                .map(|m| m.input_mode)
+                .unwrap_or_default();
+            for sh in &shard {
+                if let Ok(m) = dragon::index::metadata::load_metadata(sh) {
+                    if m.input_mode != input_mode {
+                        log::warn!(
+                            "shard {:?} was built as '{}' but the primary index is '{}'; \
+                             using the primary index's mode — absence-based calls may be \
+                             unreliable across this mix",
+                            sh,
+                            m.input_mode.as_str(),
+                            input_mode.as_str()
+                        );
+                    }
+                }
+            }
+            if !input_mode.absence_is_evidence() {
+                log::info!(
+                    "input mode '{}': marker absence is NOT evidence of deletion — \
+                     affected markers reported as not_assessed",
+                    input_mode.as_str()
+                );
+            }
+            let report = dragon::typing::report::build_report_with_mode(
+                &records,
+                &ctx.catalogue,
+                input_mode,
+            );
 
             if output == "-" {
                 let mut w = std::io::stdout();

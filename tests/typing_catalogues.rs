@@ -110,4 +110,171 @@ fn both_catalogues_load_and_have_verified_markers() {
     for g in ["rpoB", "katG", "gyrA", "embB", "pncA", "inhA"] {
         assert!(tb.marker(g).is_some(), "TB catalogue missing {g}");
     }
+    // SARS-CoV-2: same engine, a viral catalogue — the pan-organism claim.
+    let sars = catalogue("sars_cov_2.toml");
+    let nsp5 = sars.marker("nsp5_3CLpro").expect("3CLpro marker");
+    assert!(nsp5.rules.iter().any(|r| r.hgvs_p.as_deref() == Some("E166V")),
+            "nirmatrelvir E166V rule present");
+    assert!(sars.marker("Spike").is_some(), "Spike marker present");
+    for m in &sars.markers {
+        assert!(m.ref_cds.bytes().all(|b| matches!(b, b'A'|b'C'|b'G'|b'T')),
+                "SARS marker {} has a non-DNA ref_cds", m.name);
+    }
+}
+
+#[test]
+fn sars_cov2_nirmatrelvir_call_from_alignment() {
+    // Drive the viral catalogue through the caller: mutate 3CLpro codon 166
+    // (Glu) to Val and confirm the nirmatrelvir call — proving the same codon
+    // caller types a virus.
+    let sars = catalogue("sars_cov_2.toml");
+    let m = sars.marker("nsp5_3CLpro").unwrap();
+    let mut sample = m.ref_cds.as_bytes().to_vec();
+    // Glu (GAA/GAG) -> Val (GTG): change middle base of codon 166.
+    let p = (166 - 1) * 3 + 1;
+    sample[p] = b'T';
+    let t = type_marker(m, m.ref_cds.as_bytes(), &sample);
+    assert!(
+        t.resistance.iter().any(|r| r.change == "E166V"
+            && r.drugs.iter().any(|d| d == "nirmatrelvir")),
+        "expected E166V nirmatrelvir call, got {:?}",
+        t.resistance
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mycoplasma — the numbering traps and translation table 4
+// ---------------------------------------------------------------------------
+
+/// Replace the 1-based nucleotide `pos` of a non-coding marker.
+fn mutate_base(seq: &str, pos: usize, new: u8) -> Vec<u8> {
+    let mut b = seq.as_bytes().to_vec();
+    b[pos - 1] = new;
+    b
+}
+
+#[test]
+fn genitalium_23s_calls_macrolide_resistance_at_the_right_position() {
+    // A2059G in the conventional E. coli numbering is position 2072 in this
+    // organism's own frame (+13). If the catalogue had been written in E. coli
+    // coordinates, mutating 2072 would call nothing.
+    let cat = catalogue("mycoplasma_genitalium.toml");
+    let m = cat.marker("23S_rRNA").expect("23S_rRNA marker");
+    let mutant = mutate_base(&m.ref_cds, 2072, b'G');
+    let t = type_marker(m, m.ref_cds.as_bytes(), &mutant);
+    assert!(
+        t.resistance
+            .iter()
+            .any(|r| r.grade.is_resistant() && r.drugs.iter().any(|d| d == "azithromycin")),
+        "expected azithromycin resistance from 2072A>G (A2059G E. coli), got {:?}",
+        t.resistance
+    );
+}
+
+#[test]
+fn genitalium_parc_calls_s83i_the_only_validated_fluoroquinolone_marker() {
+    let cat = catalogue("mycoplasma_genitalium.toml");
+    let m = cat.marker("parC").expect("parC marker");
+    // Ser83 -> Ile (ATT). Codon 83 is this organism's numbering, NOT E. coli's.
+    let mutant = mutate_codon(&m.ref_cds, 83, "ATT");
+    let t = type_marker(m, m.ref_cds.as_bytes(), &mutant);
+    assert!(
+        t.aa_changes.iter().any(|c| c.short() == "S83I"),
+        "expected S83I, got {:?}",
+        t.aa_changes.iter().map(|c| c.short()).collect::<Vec<_>>()
+    );
+    assert!(
+        t.resistance
+            .iter()
+            .any(|r| r.change == "S83I" && r.grade.is_resistant()),
+        "S83I must be graded resistance-associated, got {:?}",
+        t.resistance
+    );
+}
+
+#[test]
+fn genitalium_parc_grades_unvalidated_variants_as_uncertain() {
+    // D87N is common but was found only in successfully treated infections, so
+    // it must NOT be reported as conferring resistance. Over-grading here would
+    // send a curable patient to a second-line drug.
+    let cat = catalogue("mycoplasma_genitalium.toml");
+    let m = cat.marker("parC").expect("parC marker");
+    let mutant = mutate_codon(&m.ref_cds, 87, "AAT"); // Asp -> Asn
+    let t = type_marker(m, m.ref_cds.as_bytes(), &mutant);
+    let call = t
+        .resistance
+        .iter()
+        .find(|r| r.change == "D87N")
+        .expect("D87N should be catalogued (as uncertain)");
+    assert!(
+        !call.grade.is_resistant(),
+        "D87N has no demonstrated failure association and must not be graded \
+         resistant, got {:?}",
+        call.grade
+    );
+}
+
+#[test]
+fn genitalium_parc_reads_internal_tga_as_tryptophan_not_stop() {
+    // REGRESSION: Mollicutes use NCBI translation table 4. parC carries
+    // internal TGA at codons 96 and 100 — a few codons past the QRDR. Under
+    // table 11 those are stops, which would both truncate the protein and fire
+    // `nonsense` loss-of-function rules on a perfectly intact gene.
+    let cat = catalogue("mycoplasma_genitalium.toml");
+    assert_eq!(
+        cat.translation_table,
+        dragon::typing::genetic_code::TransTable::Mollicute,
+        "the M. genitalium catalogue must declare translation table 4"
+    );
+    let m = cat.marker("parC").expect("parC marker");
+    assert_eq!(
+        &m.ref_cds[95 * 3..95 * 3 + 3],
+        "TGA",
+        "fixture assumption: codon 96 is TGA"
+    );
+    // Type the wild-type against itself: no changes, and crucially no nonsense.
+    let t = type_marker(m, m.ref_cds.as_bytes(), m.ref_cds.as_bytes());
+    assert!(
+        !t.aa_changes.iter().any(|c| c.is_nonsense()),
+        "wild-type parC must not contain a nonsense call, got {:?}",
+        t.aa_changes.iter().map(|c| c.short()).collect::<Vec<_>>()
+    );
+    // And a substitution at the TGA codon must read as a change FROM Trp.
+    let mutant = mutate_codon(&m.ref_cds, 96, "AAA"); // Trp -> Lys under table 4
+    let t2 = type_marker(m, m.ref_cds.as_bytes(), &mutant);
+    assert!(
+        t2.aa_changes.iter().any(|c| c.short() == "W96K"),
+        "codon 96 must read as Trp (table 4), got {:?}",
+        t2.aa_changes.iter().map(|c| c.short()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn pneumoniae_23s_calls_a2063g_in_organism_numbering() {
+    // A2063G is the organism's OWN numbering — it is NOT E. coli numbering, in
+    // which position 2063 is a C and the substitution is impossible.
+    let cat = catalogue("mycoplasma_pneumoniae.toml");
+    let m = cat.marker("23S_rRNA").expect("23S_rRNA marker");
+    assert_eq!(m.ref_cds.as_bytes()[2062], b'A', "position 2063 must be A");
+    let mutant = mutate_base(&m.ref_cds, 2063, b'G');
+    let t = type_marker(m, m.ref_cds.as_bytes(), &mutant);
+    assert!(
+        t.resistance.iter().any(|r| r.grade.is_resistant()),
+        "expected macrolide resistance from 2063A>G, got {:?}",
+        t.resistance
+    );
+}
+
+#[test]
+fn mycoplasma_catalogues_declare_no_lineage_barcode() {
+    // No hierarchical SNP-barcode scheme exists for these organisms (typing is
+    // mgpB/MG309, and MG309 is a repeat count, not a SNP). Asserting the
+    // absence keeps a future contributor from inventing one.
+    for name in ["mycoplasma_genitalium.toml", "mycoplasma_pneumoniae.toml"] {
+        let cat = catalogue(name);
+        assert!(
+            cat.barcodes.is_empty(),
+            "{name} must not declare lineage barcodes"
+        );
+    }
 }

@@ -22,18 +22,36 @@ pub fn build_cdbg(
     kmer_size: usize,
     threads: usize,
 ) -> Result<DbgResult> {
+    // Default minimum k-mer multiplicity 1 — correct for assemblies, where each
+    // k-mer occurs once per genome. Read inputs should use `build_cdbg_ab` with
+    // a higher value to drop error k-mers.
+    build_cdbg_ab(genome_dir, output_dir, kmer_size, threads, 1)
+}
+
+/// As [`build_cdbg`], but with an explicit minimum k-mer multiplicity
+/// (GGCAT `-s`). Use ≥2 for read inputs so sequencing-error k-mers are filtered
+/// out during graph construction — this is what lets reads be indexed directly
+/// (reads → coloured de Bruijn graph → typing) without a separate assembler.
+pub fn build_cdbg_ab(
+    genome_dir: &Path,
+    output_dir: &Path,
+    kmer_size: usize,
+    threads: usize,
+    min_abundance: usize,
+) -> Result<DbgResult> {
     let genome_files = crate::io::fasta::list_fasta_files(genome_dir)?;
     let num_genomes = genome_files.len();
 
     log::info!(
-        "Building ccdBG from {} genomes with k={}",
+        "Building ccdBG from {} input(s) with k={}, min-abundance={}",
         num_genomes,
-        kmer_size
+        kmer_size,
+        min_abundance,
     );
 
     // Check if GGCAT is available
     if is_ggcat_available() {
-        build_with_ggcat(genome_dir, output_dir, kmer_size, threads, num_genomes)
+        build_with_ggcat(genome_dir, output_dir, kmer_size, threads, num_genomes, min_abundance)
     } else {
         log::warn!("GGCAT not found in PATH. Using internal de Bruijn graph builder.");
         log::warn!("For best performance, install GGCAT: https://github.com/algbio/ggcat");
@@ -54,6 +72,7 @@ fn build_with_ggcat(
     kmer_size: usize,
     threads: usize,
     num_genomes: usize,
+    min_abundance: usize,
 ) -> Result<DbgResult> {
     let unitig_file = output_dir.join("unitigs.fa");
 
@@ -86,7 +105,7 @@ fn build_with_ggcat(
             "-o",
             &unitig_file.to_string_lossy(),
             "-s",
-            "1",
+            &min_abundance.to_string(),
         ])
         .status()
         .context("Failed to run GGCAT")?;

@@ -8,8 +8,13 @@ use std::io::Write;
 
 use crate::io::paf::PafRecord;
 
-use super::catalogue::Catalogue;
-use super::interpret::{assign_lineage, marker_present, resolve_presence, BarcodeObs};
+use crate::index::metadata::InputMode;
+
+use super::catalogue::{Catalogue, StructuralEvent};
+use super::interpret::{
+    assign_lineage, interpret_structural, marker_present, resolve_presence, BarcodeObs,
+    StructuralObs,
+};
 use super::{ResWire, TypingWire};
 
 /// Coverage/identity thresholds for judging a marker (esp. an RD region)
@@ -25,6 +30,13 @@ pub struct GenomeTyping {
     pub speciation: Vec<String>,
     pub resistance: Vec<ResWire>,
     pub markers_typed: Vec<String>,
+    /// Catalogued markers carrying an absence-dependent rule (whole-gene
+    /// deletion, or a presence/absence speciation call) that could NOT be
+    /// evaluated for this genome because the input mode does not license the
+    /// inference — an amplicon panel that never targeted the gene, or a
+    /// clinical specimen too thin to cover it. Reported explicitly so a silent
+    /// gene never reads as a deleted one.
+    pub not_assessed: Vec<String>,
 }
 
 /// Full report across all genomes in the search, plus a corpus aggregate.
@@ -39,6 +51,23 @@ pub struct TypingReport {
 /// Build a typing report from the flat list of PAF records produced by a
 /// typing search (records carrying `tp:Z:` tags). Pure and deterministic.
 pub fn build_report(records: &[PafRecord], catalogue: &Catalogue) -> TypingReport {
+    build_report_with_mode(records, catalogue, InputMode::default())
+}
+
+/// As [`build_report`], honouring the index's input mode.
+///
+/// The mode decides whether the *absence* of a marker may be read as evidence.
+/// On whole-genome assemblies it may: a catalogued gene that fails to align is
+/// deleted, and whole-gene deletion is itself a resistance mechanism. On
+/// amplicon or clinical input it may not — silence there means "never
+/// targeted" or "not covered", and calling it a deletion would manufacture a
+/// resistance result from missing data. In those modes the affected markers are
+/// reported under `not_assessed` instead.
+pub fn build_report_with_mode(
+    records: &[PafRecord],
+    catalogue: &Catalogue,
+    input_mode: InputMode,
+) -> TypingReport {
     // Group records by genome, keeping (marker, wire, coverage, identity).
     struct Hit {
         wire: TypingWire,
@@ -79,6 +108,10 @@ pub fn build_report(records: &[PafRecord], catalogue: &Catalogue) -> TypingRepor
             genome: gname.clone(),
             ..Default::default()
         };
+        // Dedup key for absence-derived calls, mirroring `seen_res` below:
+        // (marker, change, drugs) — the drug set must be part of the key
+        // because the same event is graded once per drug.
+        let mut seen_res_absent: HashSet<(String, String, String)> = HashSet::new();
 
         // Which markers are present (met coverage/identity)?
         let present_markers: HashSet<&str> = hits
@@ -87,12 +120,74 @@ pub fn build_report(records: &[PafRecord], catalogue: &Catalogue) -> TypingRepor
             .map(|h| h.wire.marker.as_str())
             .collect();
         // Presence markers absent from this genome (no adequately-covered hit).
-        let absent_markers: HashSet<String> = presence_markers
+        let absent_presence: HashSet<String> = presence_markers
             .iter()
             .filter(|m| !present_markers.contains(*m))
             .map(|m| m.to_string())
             .collect();
-        gt.speciation = resolve_presence(catalogue, &absent_markers);
+
+        // Catalogued markers carrying a whole-gene-deletion resistance rule
+        // that produced no adequately-covered alignment here.
+        let absent_deletion_markers: Vec<&str> = catalogue
+            .markers
+            .iter()
+            .filter(|m| {
+                m.rules
+                    .iter()
+                    .any(|r| r.event == Some(StructuralEvent::GeneDeletion))
+            })
+            .map(|m| m.name.as_str())
+            .filter(|name| !present_markers.contains(name))
+            .collect();
+
+        if input_mode.absence_is_evidence() {
+            gt.speciation = resolve_presence(catalogue, &absent_presence);
+            // Whole-gene deletion IS a resistance mechanism (e.g. loss of katG
+            // confers isoniazid resistance). It cannot be seen by `type_marker`,
+            // which only runs on markers that produced an alignment — an
+            // entirely deleted gene produces none. So it is resolved here, the
+            // one place that knows which catalogued markers never showed up.
+            for name in &absent_deletion_markers {
+                let Some(marker) = catalogue.marker(name) else {
+                    continue;
+                };
+                let obs = StructuralObs {
+                    marker_absent: true,
+                    frameshift: false,
+                    nonsense: false,
+                    any_indel: false,
+                };
+                for call in interpret_structural(marker, &[], obs) {
+                    let key = (
+                        marker.name.clone(),
+                        call.change.clone(),
+                        call.drugs.join(","),
+                    );
+                    if seen_res_absent.insert(key) {
+                        gt.resistance.push(ResWire {
+                            marker: call.marker.clone(),
+                            change: call.change.clone(),
+                            drugs: call.drugs.clone(),
+                            grade: call.grade.label().to_string(),
+                            resistant: call.grade.is_resistant(),
+                            source: call.source.clone(),
+                        });
+                    }
+                }
+            }
+        } else {
+            // Absence is uninformative in this mode: say so rather than
+            // inferring a deletion (or an absent-genotype speciation label)
+            // from data that was never able to show the gene.
+            let mut na: Vec<String> = absent_presence.iter().cloned().collect();
+            na.extend(absent_deletion_markers.iter().map(|s| s.to_string()));
+            na.sort();
+            na.dedup();
+            gt.not_assessed = na;
+            // Presence-based speciation still resolves for markers that WERE
+            // seen; only the absent ones are withheld.
+            gt.speciation = resolve_presence(catalogue, &HashSet::new());
+        }
 
         // Resistance: collect from all markers, deduping identical calls.
         // The dedup key MUST include the drug set: the WHO catalogue grades the
@@ -145,7 +240,7 @@ pub fn build_report(records: &[PafRecord], catalogue: &Catalogue) -> TypingRepor
 pub fn write_tsv<W: Write>(w: &mut W, report: &TypingReport) -> std::io::Result<()> {
     writeln!(
         w,
-        "genome\tlineage\tspeciation\tresistant_drugs\tresistance_calls\tmarkers_typed"
+        "genome\tlineage\tspeciation\tresistant_drugs\tresistance_calls\tmarkers_typed\tnot_assessed"
     )?;
     for g in &report.genomes {
         let drugs: HashSet<&str> = g
@@ -176,13 +271,16 @@ pub fn write_tsv<W: Write>(w: &mut W, report: &TypingReport) -> std::io::Result<
             .collect();
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             g.genome,
             g.lineage.as_deref().unwrap_or("-"),
             if g.speciation.is_empty() { "-".to_string() } else { g.speciation.join(";") },
             if drugs.is_empty() { "-".to_string() } else { drugs.join(";") },
             if calls.is_empty() { "-".to_string() } else { calls.join(";") },
             g.markers_typed.join(";"),
+            // Markers whose absence could not be interpreted in this input
+            // mode. Empty for assembly input, where absence IS evidence.
+            if g.not_assessed.is_empty() { "-".to_string() } else { g.not_assessed.join(";") },
         )?;
     }
     Ok(())
@@ -351,5 +449,152 @@ grade = "assoc_r"
         ];
         let report = build_report(&records, &cat);
         assert_eq!(report.genomes[0].speciation, vec!["M. tuberculosis".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod input_mode_tests {
+    use super::*;
+    use crate::io::paf::PafRecord;
+
+    /// Catalogue with a whole-gene-deletion resistance rule (the shape of the
+    /// real WHO rule: loss of katG confers isoniazid resistance) plus an
+    /// ordinary point rule, so we can check the point call keeps working while
+    /// the absence call is gated.
+    const CAT: &str = r#"
+schema_version = 0
+organism = "T"
+
+[[marker]]
+name = "katG"
+kind = "cds"
+ref_cds = "ATGAAATCTGGG"
+
+[[marker.rule]]
+event = "gene_deletion"
+drugs = ["isoniazid"]
+grade = "assoc_r"
+
+[[marker]]
+name = "gyrA"
+kind = "cds"
+ref_cds = "ATGAAATCTGGG"
+"#;
+
+    /// A PAF record for a marker that DID align, carrying a typing tag. Used to
+    /// put one genome in the report; katG is deliberately never reported, which
+    /// is what "absent" looks like to the report stage.
+    fn present_record(genome: &str, marker: &str) -> PafRecord {
+        let wire = TypingWire {
+            marker: marker.to_string(),
+            aa: Vec::new(),
+            res: Vec::new(),
+            bc: Vec::new(),
+            frameshift: false,
+            sv: Vec::new(),
+        };
+        PafRecord {
+            query_name: marker.to_string(),
+            query_len: 12,
+            query_start: 0,
+            query_end: 12,
+            strand: '+',
+            target_name: genome.to_string(),
+            target_len: 100,
+            target_start: 0,
+            target_end: 12,
+            num_matches: 12,
+            alignment_len: 12,
+            mapq: 60,
+            tags: vec![wire.to_tag()],
+        }
+    }
+
+    fn report_for(mode: InputMode) -> TypingReport {
+        let cat = Catalogue::from_toml_str(CAT).unwrap();
+        // gyrA aligns; katG does not appear at all.
+        let records = vec![present_record("g1", "gyrA")];
+        build_report_with_mode(&records, &cat, mode)
+    }
+
+    #[test]
+    fn assembly_mode_reports_absent_gene_as_deletion() {
+        // With a whole genome in hand, a catalogued gene that produced no
+        // alignment really is missing, and its loss is a resistance mechanism.
+        let report = report_for(InputMode::Assembly);
+        let g = &report.genomes[0];
+        assert!(
+            g.resistance
+                .iter()
+                .any(|r| r.change == "katG_deletion" && r.drugs.contains(&"isoniazid".to_string())),
+            "assembly input should call the katG deletion, got {:?}",
+            g.resistance
+        );
+        assert!(
+            g.not_assessed.is_empty(),
+            "nothing is withheld on assembly input, got {:?}",
+            g.not_assessed
+        );
+    }
+
+    #[test]
+    fn amplicon_mode_withholds_deletion_call() {
+        // REGRESSION: a targeted panel that never amplified katG must not have
+        // its silence read as a deletion — that would invent an isoniazid
+        // resistance call out of data that could never have shown the gene.
+        let report = report_for(InputMode::Amplicon);
+        let g = &report.genomes[0];
+        assert!(
+            !g.resistance.iter().any(|r| r.change == "katG_deletion"),
+            "amplicon input must NOT infer a deletion, got {:?}",
+            g.resistance
+        );
+        assert!(
+            g.not_assessed.iter().any(|m| m == "katG"),
+            "katG should be reported as not assessed, got {:?}",
+            g.not_assessed
+        );
+    }
+
+    #[test]
+    fn clinical_mode_withholds_deletion_call() {
+        // Same for a low-biomass clinical specimen, where absence may only mean
+        // the organism was too sparse to cover the gene.
+        let report = report_for(InputMode::Clinical);
+        let g = &report.genomes[0];
+        assert!(
+            !g.resistance.iter().any(|r| r.change == "katG_deletion"),
+            "clinical input must NOT infer a deletion, got {:?}",
+            g.resistance
+        );
+        assert!(g.not_assessed.iter().any(|m| m == "katG"));
+    }
+
+    #[test]
+    fn default_mode_is_assembly_so_existing_behaviour_is_unchanged() {
+        // `build_report` (no mode) and indices written before `input_mode`
+        // existed must behave exactly as before.
+        let cat = Catalogue::from_toml_str(CAT).unwrap();
+        let records = vec![present_record("g1", "gyrA")];
+        let legacy = build_report(&records, &cat);
+        let explicit = build_report_with_mode(&records, &cat, InputMode::Assembly);
+        assert_eq!(
+            legacy.genomes[0].resistance.len(),
+            explicit.genomes[0].resistance.len()
+        );
+        assert_eq!(InputMode::default(), InputMode::Assembly);
+    }
+
+    #[test]
+    fn min_abundance_defaults_match_the_input_kind() {
+        // Assemblies carry no read errors; amplicons are deep enough to filter
+        // hard; clinical specimens must filter gently or the low-abundance
+        // target is deleted along with the errors.
+        assert_eq!(InputMode::Assembly.default_min_abundance(), 1);
+        assert_eq!(InputMode::Amplicon.default_min_abundance(), 3);
+        assert_eq!(InputMode::Clinical.default_min_abundance(), 2);
+        assert!(InputMode::Assembly.absence_is_evidence());
+        assert!(!InputMode::Amplicon.absence_is_evidence());
+        assert!(!InputMode::Clinical.absence_is_evidence());
     }
 }
