@@ -36,13 +36,32 @@ pub fn build_index_with_options(
     threads: usize,
     max_ram_bytes: Option<usize>,
 ) -> Result<()> {
-    // min k-mer multiplicity 1: correct for assembly inputs.
-    build_index_full(genome_dir, output_dir, kmer_size, threads, max_ram_bytes, 1)
+    // Assembly input: every k-mer is real, so min multiplicity 1.
+    build_index_full(
+        genome_dir,
+        output_dir,
+        kmer_size,
+        threads,
+        max_ram_bytes,
+        1,
+        metadata::InputMode::Assembly,
+    )
 }
 
 /// As [`build_index_with_options`], with an explicit minimum k-mer multiplicity
-/// (GGCAT `-s`). Pass ≥2 for read inputs to filter sequencing-error k-mers, so
-/// a directory of per-sample reads can be indexed directly.
+/// (GGCAT `-s`) and a declared input kind.
+///
+/// `min_abundance` ≥2 filters sequencing-error k-mers, which is what lets a
+/// directory of raw READS be indexed directly — reads → de Bruijn graph →
+/// typing, with no separate assembler. Assembly is not merely optional here but
+/// undesirable for clinical work: it can be done wrong, and its consensus
+/// discards the allele-level detail that a graph keeps.
+///
+/// `input_mode` is recorded in the index metadata and later governs whether
+/// `dragon type` may read a marker's ABSENCE as evidence (see
+/// [`metadata::InputMode`]). Choosing it wrongly is not a performance question —
+/// it decides whether a gene that was never sequenced can be reported as
+/// deleted, and therefore as resistant.
 pub fn build_index_full(
     genome_dir: &Path,
     output_dir: &Path,
@@ -50,9 +69,16 @@ pub fn build_index_full(
     threads: usize,
     max_ram_bytes: Option<usize>,
     min_abundance: usize,
+    input_mode: metadata::InputMode,
 ) -> Result<()> {
     log::info!("Building Dragon index from {:?}", genome_dir);
-    log::info!("Parameters: k={}, threads={}, min-abundance={}", kmer_size, threads, min_abundance);
+    log::info!(
+        "Parameters: k={}, threads={}, min-abundance={}, input-mode={}",
+        kmer_size,
+        threads,
+        min_abundance,
+        input_mode.as_str()
+    );
     if let Some(ram) = max_ram_bytes {
         log::info!("Low-memory mode: RAM budget {} GB", ram as f64 / 1_073_741_824.0);
     }
@@ -148,7 +174,7 @@ pub fn build_index_full(
     spec_index.save(output_dir)?;
 
     // Write metadata
-    metadata::write_metadata(output_dir, &dbg_result, &unitigs)?;
+    metadata::write_metadata_with_mode(output_dir, &dbg_result, &unitigs, input_mode)?;
 
     log::info!("Index construction complete. Output: {:?}", output_dir);
     Ok(())
