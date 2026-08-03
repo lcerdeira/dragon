@@ -1,0 +1,145 @@
+# Resistance & lineage typing (`dragon type`)
+
+Dragon can type an indexed genome collection for antimicrobial resistance and
+lineage/genotype in a single alignment pass, using a human-readable catalogue.
+This is the engine behind **Thundera**, the catalogue-driven typing tool built
+on Dragon.
+
+## The idea: the catalogue is the query
+
+Instead of pre-compiling a probe for every catalogued allele (as k-mer panel
+tools do), Dragon uses the catalogue's **reference coding sequence as the
+query** and aligns it against the collection. Because the query is the reference
+gene, a mismatch column is a variant of the sampled genome and its codon number
+is intrinsic to the query position. A determinant such as `gyrA S83L` is
+therefore a property of the alignment — resolved once and reported across every
+genome carrying that allele (align-once, report-everywhere).
+
+Adding a mutation is a single line of HGVS in a catalogue file — no probe
+construction, no recompilation.
+
+## Quick start
+
+```bash
+# type an indexed collection against a catalogue
+dragon type -i my_index -c catalogues/mycobacterium_tuberculosis.toml -o result
+
+# outputs:
+#   result.typing.tsv   — per genome: lineage, resistant drugs, determinants, markers
+#   result.alleles.tsv  — corpus-wide allele frequencies
+```
+
+Key flags: `--min-identity` / `--min-query-coverage` (marker-hit thresholds),
+`--max-target-seqs 0` (no cap — type every carrier), `--min-chain-score 0`
+(short markers such as lineage-barcode windows).
+
+## Catalogues
+
+One TOML file per organism defines everything; adding a pathogen means writing a
+catalogue, not code. Shipped catalogues live in `catalogues/`:
+
+| Organism | Contents |
+|---|---|
+| `mycobacterium_tuberculosis.toml` | WHO 2nd-ed. catalogue (2,375 rules, 20 genes) + TB-Profiler lineage barcode |
+| `salmonella_typhi.toml` | CT18 QRDR + GenoTyphi lineage barcode |
+| `sars_cov_2.toml` | nsp5/3CLpro (nirmatrelvir) + Spike VOC markers |
+| `mycoplasma_genitalium.toml` | 23S rRNA (azithromycin) + parC/gyrA QRDR (moxifloxacin) |
+| `mycoplasma_pneumoniae.toml` | 23S rRNA (macrolides) |
+
+A catalogue declares:
+
+```toml
+[[marker]]                 # a gene/region used as a query
+name = "rpoB"
+kind = "cds"               # cds | noncoding
+ref_cds = "ATG…"           # the reference sequence Dragon aligns with
+
+[[marker.rule]]            # a resistance rule, keyed by HGVS
+hgvs_p = "S450L"
+drugs = ["rifampicin"]
+grade = "assoc_r"          # WHO 5-tier grading
+source = "WHO-UCN-TB-2023.5"
+
+[[barcode]]                # a lineage-defining SNP
+genotype = "4.3.1"
+marker = "…"
+ref_pos = 1234
+alt = "T"
+parent = "4.3"
+```
+
+Rules can also be non-coding (`hgvs_c`, e.g. promoter `c.-15C>T`) or structural
+(`event = "gene_deletion" | "large_deletion" | "any_indel" | "frameshift" |
+"nonsense"` — loss-of-function, detected from the alignment without read
+mapping).
+
+Catalogues are generated and verified programmatically (`scripts/
+import_who_catalogue.py`, `import_genotyphi.py`, `import_tb_barcode.py`): every
+rule's reference residue is checked against the CDS translation at import, so
+numbering-convention errors are caught rather than trusted.
+
+## What it reports
+
+- **Resistance** — per drug, with WHO 5-tier grade and provenance. Uncatalogued
+  changes in a catalogued gene are surfaced too (a fixed-panel tool cannot).
+- **Lineage / genotype** — from a hierarchical SNP barcode (GenoTyphi /
+  TB-Profiler schemes), resolved to the most-derived consistent genotype.
+- **Structural / loss-of-function** — nonsense, frameshift, large and whole-gene
+  deletions, and Region-of-Difference presence/absence for speciation.
+
+## Clean reports
+
+`scripts/thundera_report.py` renders a clinician-facing HTML report per genome
+(predicted resistance, determinants with grade, uncatalogued variants for
+review, catalogue + engine version stamp). `desktop/thundera_app.py` wraps the
+whole flow in a zero-dependency local app — pick a genome and a catalogue in the
+browser, get a report; data stays on the machine.
+
+## Input modes: assembly, amplicon, or clinical reads
+
+Dragon indexes raw reads directly — no external assembler — so an assembly step
+that can go wrong, and whose consensus discards allele-level detail, is never
+forced on you. Declare what the input is at index time:
+
+```bash
+dragon index -i reads_dir -o idx --input-mode clinical
+dragon type  -i idx -c catalogues/mycoplasma_genitalium.toml -o result
+```
+
+| `--input-mode` | For | min-abundance | Is marker absence evidence? |
+|---|---|---|---|
+| `assembly` (default) | whole-genome assemblies | 1 | **yes** — a gene that fails to align is deleted |
+| `amplicon` | targeted panels | 3 | no — a gene outside the panel is silent, not absent |
+| `clinical` | reads from a clinical/metagenomic specimen | 2 | no — the organism may be too sparse to cover it |
+
+This is a correctness setting, not tuning. Whole-gene deletion is itself a
+resistance mechanism (loss of *katG* confers isoniazid resistance), so on
+assembly input an unaligned marker is reported as deleted. On amplicon or
+clinical input that inference is invalid — silence there means "never targeted"
+or "not covered" — and Dragon reports the marker under `not_assessed` instead of
+manufacturing a resistance call from missing data. The mode is recorded in the
+index and read back automatically by `dragon type`, so it cannot be forgotten.
+
+`--min-abundance` (the de Bruijn multiplicity filter that removes
+sequencing-error k-mers) defaults from the mode and can be overridden. Filtering
+harder is not always better: on a low-biomass specimen the target organism's own
+k-mers are rare too.
+
+## Validation
+
+The method has been validated against large public truth sets:
+
+- **M. tuberculosis (CRyPTIC, 10,584 genomes):** rifampicin 96.4% / 95.9%
+  sensitivity/specificity, isoniazid 91.9% / 95.7%; specificity ≥95.5% across
+  eight first/second-line drugs. On par with TB-Profiler run on the same
+  assemblies.
+- **S. Typhi (Typhoid Genomics Consortium, 12,845 genomes):** every QRDR
+  determinant at 95.7–100% sensitivity, ≥99.5% specificity; lineage matches
+  Mykrobe for 95.9% of genomes.
+- **SARS-CoV-2:** every variant-defining Spike substitution recovered at
+  92.7–100% per lineage (all five BA.1 markers and three of four Gamma markers
+  at 100%), concordant with deposited Pango lineage — one tool spanning
+  bacteria and viruses.
+
+See `docs/design/typing-and-genotyping.md` for the design and
+`docs/manuscript/` for the full results.
