@@ -69,12 +69,11 @@ pub fn load_zarr_ref(zarr: &Path) -> Result<ZarrAlignRef> {
         cumulative_lengths: CumulativeLengthIndex::from_lengths(&lengths),
     };
 
-    // Materialise colours per unitig (one Roaring bitmap each).
-    let nu = zcolors.num_unitigs() as u32;
-    let mut colors: Vec<RoaringBitmap> = Vec::with_capacity(nu as usize);
-    for u in 0..nu {
-        colors.push(zcolors.get_colors(u)?);
-    }
+    // Materialise colours per unitig (one Roaring bitmap each) in a single
+    // sequential pass. A per-unitig `get_colors` loop re-decompresses each
+    // Zstd chunk once per unitig it contains, which dominated start-up on
+    // large stores (>8 min just here on an 18k-genome store).
+    let colors: Vec<RoaringBitmap> = zcolors.load_all_colors()?;
 
     // Materialise genome paths (index i == genome i).
     let mut gpaths: Vec<GenomePath> = Vec::with_capacity(zpaths.num_genomes as usize);
