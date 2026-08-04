@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use anyhow::Result;
 use roaring::RoaringBitmap;
 
 use crate::index::color::ColorIndex;
@@ -21,6 +22,31 @@ use crate::query::KmerCache;
 use crate::query::bayes::{bayesian_probs, bayesian_ani};
 use crate::query::spaced_seed::{AnchorConfig, pigeonhole_search};
 use crate::query::sprt::{SprtDecision, SprtState};
+
+/// Genome-membership lookup for [`containment_rank`].
+///
+/// The only thing containment ranking needs from a colour store is "which
+/// genomes carry this unitig?" and "how many genomes are there?". Abstracting
+/// those two operations lets the binary index (`ColorIndex`, mmap-backed) and
+/// the Zarr-backed path (colours materialised as `Vec<RoaringBitmap>`) share a
+/// *single* containment implementation, instead of the Zarr path re-deriving
+/// containment and drifting from this one — the source of a string of
+/// silent bugs (missing reverse strand, wrong denominator, no IDF ranking).
+pub trait ColorSource {
+    /// Genomes that contain `unitig_id`, as a bitmap of genome ids.
+    fn get_colors(&self, unitig_id: u32) -> Result<RoaringBitmap>;
+    /// Total number of genomes in the collection (the IDF denominator).
+    fn num_genomes(&self) -> u64;
+}
+
+impl ColorSource for ColorIndex {
+    fn get_colors(&self, unitig_id: u32) -> Result<RoaringBitmap> {
+        ColorIndex::get_colors(self, unitig_id)
+    }
+    fn num_genomes(&self) -> u64 {
+        ColorIndex::num_genomes(self)
+    }
+}
 
 /// A genome ranked by k-mer containment.
 #[derive(Clone, Debug)]
@@ -58,10 +84,10 @@ pub struct ContainmentHit {
 /// falls back to live FM-index lookups.  The cache is built once per shard
 /// across all queries and shared read-only, so this function is `Sync`-safe
 /// for parallel query processing.
-pub fn containment_rank(
+pub fn containment_rank<C: ColorSource + ?Sized>(
     query: &[u8],
     fm_index: &DragonFmIndex,
-    color_index: &ColorIndex,
+    color_index: &C,
     kmer_size: usize,
     max_seed_freq: usize,
     kmer_cache: Option<&KmerCache>,
