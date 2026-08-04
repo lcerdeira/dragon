@@ -15,7 +15,8 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
-use dragon::index::paths_v4::{is_v4, migrate_v3_to_v4};
+use dragon::index::paths_v2::is_v2;
+use dragon::index::paths_v4::{is_v4, migrate_v2_to_v4, migrate_v3_to_v4};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -37,11 +38,18 @@ fn main() -> Result<()> {
         }
 
         let tmp = dir.join("paths.bin.v4.tmp");
-        let bak = dir.join("paths.bin.v3.bak");
-        eprintln!("[migrate] {dir:?} ...");
+        let bak = dir.join("paths.bin.pre-v4.bak");
+        // `dragon index` writes v2, so accept it directly rather than forcing
+        // the caller through the intermediate v2 -> v3 hop.
+        let from_v2 = is_v2(&paths)?;
+        eprintln!("[migrate] {dir:?} (source: {}) ...", if from_v2 { "v2" } else { "v3" });
 
-        let stats = migrate_v3_to_v4(&paths, &tmp)
-            .with_context(|| format!("migrate {paths:?}"))?;
+        let stats = if from_v2 {
+            migrate_v2_to_v4(&paths, &tmp)
+        } else {
+            migrate_v3_to_v4(&paths, &tmp)
+        }
+        .with_context(|| format!("migrate {paths:?}"))?;
 
         let ratio = stats.old_size as f64 / stats.new_size.max(1) as f64;
         eprintln!("  {} genomes, {} unitigs", stats.num_genomes, stats.num_unitigs);
