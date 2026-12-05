@@ -399,6 +399,36 @@ fn test_multi_index_search() {
     // Verify the multi-index search ran against both shards without panic
 }
 
+/// Search both strands, the way the real query path does.
+///
+/// `fm.search` is a plain forward search over the concatenated unitig text. In
+/// a CANONICAL de Bruijn graph each unitig is stored in whichever orientation
+/// GGCAT picked, and that choice is not stable across runs (it is built
+/// multi-threaded). So "the forward k-mer is present in the text" is not a
+/// property the index guarantees — only "the k-mer or its reverse complement
+/// is". Asserting the forward-only form made these tests flaky: on the HPC,
+/// isolated and serial, the same test passed and failed in alternate runs.
+/// `src/query/zarr_align.rs` already searches both strands for exactly this
+/// reason; the tests simply had not followed suit.
+fn search_canonical(fm: &dragon::index::fm::DragonFmIndex, kmer: &[u8]) -> Vec<usize> {
+    let hits = fm.search(kmer);
+    if !hits.is_empty() {
+        return hits;
+    }
+    let rc: Vec<u8> = kmer
+        .iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'T' => b'A',
+            b'C' => b'G',
+            b'G' => b'C',
+            other => other,
+        })
+        .collect();
+    fm.search(&rc)
+}
+
 #[test]
 fn test_end_to_end_small_dataset() {
     let dir = TempDir::new().unwrap();
@@ -441,8 +471,11 @@ fn test_end_to_end_small_dataset() {
 
     // Search for a k-mer from the core — should find hits
     let kmer = &core.as_bytes()[600..615]; // 15-mer
-    let hits = fm.search(kmer);
-    assert!(!hits.is_empty(), "Should find core k-mer in index");
+    let hits = search_canonical(&fm, kmer);
+    assert!(
+        !hits.is_empty(),
+        "Should find core k-mer in index (either strand)"
+    );
 }
 
 #[test]
@@ -462,7 +495,7 @@ fn test_end_to_end_with_mutations() {
 
     // Query with 0% divergence — should find many seeds
     let query_exact = &genome.as_bytes()[500..1500];
-    let hits_exact = fm.search(&query_exact[0..15]);
+    let hits_exact = search_canonical(&fm, &query_exact[0..15]);
     assert!(!hits_exact.is_empty(), "Exact match should find seeds");
 
     // Query with 5% divergence — should still find some seeds with k=15
@@ -472,7 +505,7 @@ fn test_end_to_end_with_mutations() {
     for i in 0..query_mutated.len().saturating_sub(15) {
         let kmer = &query_mutated.as_bytes()[i..i + 15];
         if kmer.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
-            let hits = fm.search(kmer);
+            let hits = search_canonical(&fm, kmer);
             if !hits.is_empty() {
                 found_any = true;
                 break;
