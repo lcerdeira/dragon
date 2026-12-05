@@ -103,6 +103,12 @@ pub struct Rule {
     /// Provenance (PMID, catalogue id, DOI). Required for auditability.
     #[serde(default)]
     pub source: Option<String>,
+    /// Primary citation for this specific rule's grading, as a PMID. Kept
+    /// separate from `source` (which carries the catalogue or dataset the rule
+    /// came from) so a reviewer can check the grade against the paper that
+    /// justifies it, one rule at a time.
+    #[serde(default)]
+    pub pmid: Option<String>,
 }
 
 /// A marker: a reference gene / region Dragon aligns with as a query.

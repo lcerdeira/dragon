@@ -172,7 +172,7 @@ fn genitalium_23s_calls_macrolide_resistance_at_the_right_position() {
 }
 
 #[test]
-fn genitalium_parc_calls_s83i_the_only_validated_fluoroquinolone_marker() {
+fn genitalium_parc_calls_s83i_the_dominant_fluoroquinolone_marker() {
     let cat = catalogue("mycoplasma_genitalium.toml");
     let m = cat.marker("parC").expect("parC marker");
     // Ser83 -> Ile (ATT). Codon 83 is this organism's numbering, NOT E. coli's.
@@ -193,6 +193,59 @@ fn genitalium_parc_calls_s83i_the_only_validated_fluoroquinolone_marker() {
 }
 
 #[test]
+fn genitalium_parc_grades_s83r_as_resistant() {
+    // REGRESSION, clinically load-bearing. S83R was first graded `uncertain`
+    // here on a misreading of the source cohort: it is NOT among the variants
+    // seen only in cured infections. Both S83R cases in the pooled cohort
+    // FAILED moxifloxacin (2/2, P=.0022). Grading it uncertain would tell a
+    // clinician that a moxifloxacin-resistant infection is treatable with
+    // moxifloxacin — an error in the one direction that harms a patient.
+    let cat = catalogue("mycoplasma_genitalium.toml");
+    let m = cat.marker("parC").expect("parC marker");
+    let mutant = mutate_codon(&m.ref_cds, 83, "CGT"); // Ser -> Arg
+    let t = type_marker(m, m.ref_cds.as_bytes(), &mutant);
+    let call = t
+        .resistance
+        .iter()
+        .find(|r| r.change == "S83R")
+        .expect("S83R must be catalogued");
+    assert!(
+        call.grade.is_resistant(),
+        "S83R is associated with moxifloxacin failure and must be graded \
+         resistance-associated, got {:?}",
+        call.grade
+    );
+}
+
+#[test]
+fn mycoplasma_rules_carry_a_primary_citation() {
+    // Every graded rule should name the paper that justifies its grade, so a
+    // reviewer can check one rule at a time. The single deliberate exception is
+    // M. pneumoniae A2067G, kept as `uncertain` precisely because no MIC or
+    // outcome data was located for it.
+    for name in ["mycoplasma_genitalium.toml", "mycoplasma_pneumoniae.toml"] {
+        let cat = catalogue(name);
+        for m in &cat.markers {
+            for r in &m.rules {
+                let change = r
+                    .hgvs_p
+                    .clone()
+                    .or_else(|| r.hgvs_c.clone())
+                    .unwrap_or_default();
+                if change == "c.2067A>G" {
+                    continue; // documented exception
+                }
+                assert!(
+                    r.pmid.is_some(),
+                    "{name}: {}/{change} has no primary citation",
+                    m.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn genitalium_parc_grades_unvalidated_variants_as_uncertain() {
     // D87N is common but was found only in successfully treated infections, so
     // it must NOT be reported as conferring resistance. Over-grading here would
@@ -206,6 +259,8 @@ fn genitalium_parc_grades_unvalidated_variants_as_uncertain() {
         .iter()
         .find(|r| r.change == "D87N")
         .expect("D87N should be catalogued (as uncertain)");
+    // Contrast with S83R above: that one DOES fail treatment and is graded
+    // resistant. The distinction is the whole point of grading per variant.
     assert!(
         !call.grade.is_resistant(),
         "D87N has no demonstrated failure association and must not be graded \

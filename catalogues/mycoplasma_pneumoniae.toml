@@ -87,39 +87,44 @@ hgvs_c = "c.2063A>G"
 drugs = ["azithromycin", "erythromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 1,272-isolate series"
-# A2058G in E. coli numbering. 96.5% of macrolide-resistant isolates; high-level
+pmid = "41156703"
+# A2058G in E. coli numbering. 96.5% of resistant isolates (1229/1274); high-level, erythromycin MIC 32->256 mg/L
 
 [[marker.rule]]
 hgvs_c = "c.2063A>T"
 drugs = ["azithromycin", "erythromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 1,272-isolate series"
-# A2063T in E. coli numbering. 2.4%
+pmid = "41156703"
+# A2063T in E. coli numbering. 2.4% (30/1274)
 
 [[marker.rule]]
 hgvs_c = "c.2063A>C"
 drugs = ["azithromycin", "erythromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 1,272-isolate series"
-# A2063C in E. coli numbering. 0.2%
+pmid = "41156703"
+# A2063C in E. coli numbering. 0.2% (3/1274)
 
 [[marker.rule]]
 hgvs_c = "c.2064A>G"
 drugs = ["azithromycin", "erythromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 1,272-isolate series"
-# A2059G in E. coli numbering. 0.5%; high-level, 14- and 16-membered macrolides
+pmid = "41156703"
+# A2059G in E. coli numbering. 0.5% (7/1274); high-level, 14- and 16-membered macrolides
 
 [[marker.rule]]
 hgvs_c = "c.2067A>G"
 drugs = ["azithromycin", "erythromycin"]
 grade = "uncertain"
 source = "23S rRNA domain V; frequencies from a 1,272-isolate series"
-# A2062G in E. coli numbering. low-level resistance only
+# A2062G in E. coli numbering. rare; no MIC or outcome data located for this substitution
 
 [[marker.rule]]
 hgvs_c = "c.2617C>G"
 drugs = ["azithromycin", "erythromycin"]
 grade = "uncertain"
 source = "23S rRNA domain V; frequencies from a 1,272-isolate series"
-# C2611G in E. coli numbering. markedly lower MIC than A2063G
+pmid = "41156703"
+# C2611G in E. coli numbering. 0.2% (2/1274); low-level, markedly lower MIC than A2063G

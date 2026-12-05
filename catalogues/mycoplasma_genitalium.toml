@@ -90,35 +90,40 @@ hgvs_c = "c.2071A>G"
 drugs = ["azithromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 4,019-isolate series"
-# A2058G in E. coli numbering. 34.7% of macrolide-resistant M. genitalium
+pmid = "41900424"
+# A2058G in E. coli numbering. 34.7% of 23S-mutant M. genitalium (435/1253)
 
 [[marker.rule]]
 hgvs_c = "c.2071A>T"
 drugs = ["azithromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 4,019-isolate series"
-# A2058T in E. coli numbering. 11.3%; rising, with evidence of clonal spread
+pmid = "36358147"
+# A2058T in E. coli numbering. 11.3% (142/1253); rising 2.8%->12.9% of resistant strains, peak 28.1% in 2020
 
 [[marker.rule]]
 hgvs_c = "c.2071A>C"
 drugs = ["azithromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 4,019-isolate series"
-# A2058C in E. coli numbering. 0.4%
+pmid = "41900424"
+# A2058C in E. coli numbering. 0.4% (5/1253)
 
 [[marker.rule]]
 hgvs_c = "c.2072A>G"
 drugs = ["azithromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 4,019-isolate series"
-# A2059G in E. coli numbering. 52.8%, the commonest allele
+pmid = "41900424"
+# A2059G in E. coli numbering. 52.8% (661/1253), the commonest allele
 
 [[marker.rule]]
 hgvs_c = "c.2072A>C"
 drugs = ["azithromycin"]
 grade = "assoc_r"
 source = "23S rRNA domain V; frequencies from a 4,019-isolate series"
-# A2059C in E. coli numbering. 4.3%
+pmid = "41900424"
+# A2059C in E. coli numbering. 4.3% (54/1253)
 [[marker]]
 name = "parC"
 kind = "cds"
@@ -164,42 +169,48 @@ hgvs_p = "S83I"
 drugs = ["moxifloxacin"]
 grade = "assoc_r"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# 52.2% of parC mutants; the only parC variant with demonstrated moxifloxacin failure
+pmid = "32031634"
+# 52.2% of parC mutants; in 76.2% of moxifloxacin failures vs 7.8% of cures (P<.001). Absence of any parC S83/D87 change predicts 98.3% cure; S83I predicts 62.5% failure
+
+[[marker.rule]]
+hgvs_p = "S83R"
+drugs = ["moxifloxacin"]
+grade = "assoc_r"
+source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
+pmid = "36722416"
+# 7.0% of parC mutants; significantly associated with moxifloxacin failure (2/2 cases failed, P=.0022)
 
 [[marker.rule]]
 hgvs_p = "S83N"
 drugs = ["moxifloxacin"]
 grade = "uncertain"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# 11.8%; found only in successfully treated infections
-
-[[marker.rule]]
-hgvs_p = "S83R"
-drugs = ["moxifloxacin"]
-grade = "uncertain"
-source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# 7.0%; found only in successfully treated infections
+pmid = "36722416"
+# 11.8%; reported only in successfully treated infections
 
 [[marker.rule]]
 hgvs_p = "D87N"
 drugs = ["moxifloxacin"]
 grade = "uncertain"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# 19.8%; no demonstrated failure association
+pmid = "36722416"
+# 19.8%; reported only in successfully treated infections
 
 [[marker.rule]]
 hgvs_p = "D87Y"
 drugs = ["moxifloxacin"]
 grade = "uncertain"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# 8.3%; raises MIC in vitro, no failure association
+pmid = "36722416"
+# 8.3%; raises moxifloxacin MIC in vitro but reported only in successfully treated infections
 
 [[marker.rule]]
 hgvs_p = "D87H"
 drugs = ["moxifloxacin"]
 grade = "uncertain"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# 1.1%; no demonstrated failure association
+pmid = "36722416"
+# 1.1%; reported only in successfully treated infections
 [[marker]]
 name = "gyrA"
 kind = "cds"
@@ -247,25 +258,29 @@ hgvs_p = "M95I"
 drugs = ["moxifloxacin"]
 grade = "assoc_r_interim"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# commonest gyrA variant; with parC S83I raises failure 43.2% -> 80.6%
+pmid = "36722416"
+# commonest gyrA variant; dual parC S83I + gyrA raises failure from 43.2% (16/37) to 80.6% (25/31), P=.0027. gyrA alone does not appear to confer moxifloxacin resistance
 
 [[marker.rule]]
 hgvs_p = "M95V"
 drugs = ["moxifloxacin"]
 grade = "uncertain"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# less common; potentiating effect not separately shown
+pmid = "29883482"
+# less common; potentiating effect not separately demonstrated
 
 [[marker.rule]]
 hgvs_p = "D99N"
 drugs = ["moxifloxacin"]
 grade = "assoc_r_interim"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# potentiates parC S83I
+pmid = "36722416"
+# potentiates parC S83I (see M95I note); not independently predictive
 
 [[marker.rule]]
 hgvs_p = "D99Y"
 drugs = ["moxifloxacin"]
 grade = "uncertain"
 source = "parC/gyrA QRDR; see catalogue notes for outcome associations"
-# potentiating effect not separately shown
+pmid = "29883482"
+# potentiating effect not separately demonstrated
