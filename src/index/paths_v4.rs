@@ -352,14 +352,46 @@ pub fn migrate_v3_to_v4(v3_path: &Path, v4_path: &Path) -> Result<MigrationV4Sta
 
     let src = MmapPathIndexV3::open(v3_path)
         .with_context(|| format!("open v3 source {v3_path:?}"))?;
-    let num_genomes = src.num_genomes();
+    let n = src.num_genomes();
+    migrate_to_v4_from(v3_path, v4_path, n, |gid| {
+        src.get_path(gid)?
+            .ok_or_else(|| anyhow::anyhow!("v3 genome {gid} missing"))
+    })
+}
 
+/// Migrate a v2 paths.bin to v4. v2 is what `build_path_index` writes, so this
+/// is the conversion that lets a freshly built index reach the compact
+/// graph-edge encoding without the manual v2 → v3 → v4 binary hop.
+pub fn migrate_v2_to_v4(v2_path: &Path, v4_path: &Path) -> Result<MigrationV4Stats> {
+    use crate::index::paths_v2::MmapPathIndex;
+
+    let src = MmapPathIndex::open(v2_path)
+        .with_context(|| format!("open v2 source {v2_path:?}"))?;
+    let n = src.num_genomes();
+    migrate_to_v4_from(v2_path, v4_path, n, |gid| {
+        src.get_path(gid)?
+            .ok_or_else(|| anyhow::anyhow!("v2 genome {gid} missing"))
+    })
+}
+
+/// Shared two-pass migration driver, generic over the source format. Pass 1
+/// derives the successor CSR from the transitions actually observed in the
+/// walks; pass 2 re-encodes each genome against that CSR. Only one
+/// `GenomePath` is resident at a time, so peak memory is the CSR plus the
+/// largest single genome — not the whole path set.
+fn migrate_to_v4_from<F>(
+    src_path: &Path,
+    v4_path: &Path,
+    num_genomes: u64,
+    get_path: F,
+) -> Result<MigrationV4Stats>
+where
+    F: Fn(u32) -> Result<GenomePath>,
+{
     let mut succ_sets: HashMap<u32, BTreeSet<u32>> = HashMap::new();
     let mut max_unitig: u32 = 0;
     for gid in 0..num_genomes {
-        let p = src
-            .get_path(gid as u32)?
-            .ok_or_else(|| anyhow::anyhow!("v3 genome {gid} missing"))?;
+        let p = get_path(gid as u32)?;
         for w in p.steps.windows(2) {
             let a = node_of(w[0].unitig_id, w[0].is_reverse);
             let b = node_of(w[1].unitig_id, w[1].is_reverse);
@@ -370,17 +402,13 @@ pub fn migrate_v3_to_v4(v3_path: &Path, v4_path: &Path) -> Result<MigrationV4Sta
         }
     }
     let num_unitigs = u64::from(max_unitig) + 1;
-    let num_nodes = num_unitigs * 2;
-    let (succ_offsets, succ_values) = freeze_csr(&succ_sets, num_nodes);
+    let (succ_offsets, succ_values) = freeze_csr(&succ_sets, num_unitigs * 2);
     drop(succ_sets);
 
-    let genome_iter = (0..num_genomes).map(|gid| {
-        src.get_path(gid as u32)?
-            .ok_or_else(|| anyhow::anyhow!("v3 genome {gid} missing in pass 2"))
-    });
+    let genome_iter = (0..num_genomes).map(|gid| get_path(gid as u32));
     write_v4_file(
         v4_path,
-        num_genomes as u64,
+        num_genomes,
         num_unitigs,
         &succ_offsets,
         &succ_values,
@@ -388,9 +416,9 @@ pub fn migrate_v3_to_v4(v3_path: &Path, v4_path: &Path) -> Result<MigrationV4Sta
     )?;
 
     Ok(MigrationV4Stats {
-        num_genomes: num_genomes as u64,
+        num_genomes,
         num_unitigs,
-        old_size: std::fs::metadata(v3_path)?.len(),
+        old_size: std::fs::metadata(src_path)?.len(),
         new_size: std::fs::metadata(v4_path)?.len(),
     })
 }
@@ -472,15 +500,23 @@ impl MmapPathIndexV4 {
     /// Return the number of distinct successors of unitig `uid` in the shared
     /// CSR successor table.  O(1): reads two entries from succ_offsets.
     /// Returns 0 if `uid` is out of range or the v4 index has no successor table.
+    /// Distinct cDBG successors of `unitig_id`, summed over both
+    /// orientations.
+    ///
+    /// The CSR is indexed by NODE, not by unitig: node = (unitig_id << 1) |
+    /// is_reverse, so `succ_offsets` holds 2*num_unitigs + 1 rows. Indexing
+    /// it directly with a unitig id reads an unrelated node's row.
     pub fn unitig_successor_degree(&self, unitig_id: u32) -> u32 {
-        let uid = unitig_id as usize;
-        let n_unitigs = self.succ_offsets.len().saturating_sub(1);
-        if uid >= n_unitigs {
-            return 0;
+        let n_nodes = self.succ_offsets.len().saturating_sub(1);
+        let mut degree: u64 = 0;
+        for is_reverse in 0..2u32 {
+            let node = ((unitig_id << 1) | is_reverse) as usize;
+            if node >= n_nodes {
+                continue;
+            }
+            degree += self.succ_offsets[node + 1].saturating_sub(self.succ_offsets[node]);
         }
-        let lo = self.succ_offsets[uid];
-        let hi = self.succ_offsets[uid + 1];
-        hi.saturating_sub(lo) as u32
+        degree.min(u64::from(u32::MAX)) as u32
     }
 
     /// Decode the entire genome path. Provided for compatibility; for hot
@@ -608,7 +644,7 @@ impl MmapPathIndexV4 {
         gid: u64,
         start: u64,
         end: u64,
-        mut emit: F,
+        emit: F,
     ) -> Result<(String, u64)> {
         let lo = self.genome_offsets[gid as usize] as usize;
         let hi = self.genome_offsets[gid as usize + 1] as usize;
@@ -616,174 +652,206 @@ impl MmapPathIndexV4 {
             bail!("corrupt genome offset table for genome {gid}");
         }
         let blob = &self.mmap[lo..hi];
-
-        let mut p = 0usize;
-        let (name_len, np) = read_varint(blob, p)?;
-        p = np;
-        if p + name_len as usize > blob.len() {
-            bail!("genome {gid}: name overruns blob");
-        }
-        let name = std::str::from_utf8(&blob[p..p + name_len as usize])
-            .with_context(|| format!("genome {gid}: name not UTF-8"))?
-            .to_owned();
-        p += name_len as usize;
-
-        let (genome_length, np) = read_varint(blob, p)?;
-        p = np;
-        let (num_steps, np) = read_varint(blob, p)?;
-        p = np;
-        let (num_checkpoints, np) = read_varint(blob, p)?;
-        p = np;
-        let (stream_size, np) = read_varint(blob, p)?;
-        p = np;
-
-        if num_steps == 0 {
-            return Ok((name, genome_length));
-        }
-        if num_checkpoints == 0 {
-            bail!("genome {gid}: non-empty path with zero checkpoints");
-        }
-
-        // Decode checkpoint table.
-        struct CP {
-            step_idx: u32,
-            genome_offset: u64,
-            node: u32,
-            stream_pos: u64,
-        }
-        let mut ckpts: Vec<CP> = Vec::with_capacity(num_checkpoints as usize);
-        for _ in 0..num_checkpoints {
-            let (si, np) = read_varint(blob, p)?;
-            p = np;
-            let (go, np) = read_varint(blob, p)?;
-            p = np;
-            let (nd, np) = read_varint(blob, p)?;
-            p = np;
-            let (sp, np) = read_varint(blob, p)?;
-            p = np;
-            ckpts.push(CP {
-                step_idx: si as u32,
-                genome_offset: go,
-                node: nd as u32,
-                stream_pos: sp,
-            });
-        }
-        let stream_start = p;
-        let stream_end = stream_start + stream_size as usize;
-        if stream_end > blob.len() {
-            bail!("genome {gid}: stream overruns blob");
-        }
-
-        // Find the latest checkpoint with genome_offset <= start.
-        // partition_point returns the first idx where pred is FALSE; we want
-        // the last where it's TRUE.
-        let cp_idx = ckpts
-            .partition_point(|c| c.genome_offset <= start)
-            .saturating_sub(1);
-        let cp = &ckpts[cp_idx];
-
-        // The checkpoint's `stream_pos` is where step `step_idx`'s record
-        // starts. For step 0 (the first step) this is the first_node/first_off
-        // pair; for step >0 this is the (edge, delta) pair to step_idx.
-        let mut pp = stream_start + cp.stream_pos as usize;
-        let mut node;
-        let mut offset;
-        let mut step_idx;
-
-        if cp.step_idx == 0 {
-            // Read first step from full encoding.
-            let (fn_, np) = read_varint(blob, pp)?;
-            pp = np;
-            let (fo, np) = read_varint(blob, pp)?;
-            pp = np;
-            node = fn_ as u32;
-            offset = fo;
-            step_idx = 0u32;
-        } else {
-            // Resume from the recorded (prev_node, prev_off) and consume the
-            // (edge, delta) at stream_pos to advance to step_idx.
-            node = cp.node;
-            offset = cp.genome_offset;
-            // To reach step_idx we'd consume one (edge, delta) — but the
-            // checkpoint already stores (node, offset) AT step_idx, with
-            // stream_pos pointing to step_idx's record. So actually the state
-            // recorded IS step_idx; stream_pos is where step_idx's data lives.
-            // The "checkpoint records prev_node/prev_off" path was the
-            // build-time view. At read time we treat the checkpoint as: "step
-            // step_idx has node=cp.node, offset=cp.genome_offset, and its
-            // record is at stream_pos" — same as step 0's special encoding.
-            //
-            // The writer's chosen layout: for step_idx >= 1 the record at
-            // stream_pos is (edge, delta) that takes (prev_node, prev_off) TO
-            // (node, offset). The checkpoint stores prev_node/prev_off so we
-            // must apply the record to obtain step_idx's data.
-            let (edge, np) = read_varint(blob, pp)?;
-            pp = np;
-            let (delta, np) = read_varint(blob, pp)?;
-            pp = np;
-            let slo = self.succ_offsets[node as usize] as usize;
-            let shi = self.succ_offsets[node as usize + 1] as usize;
-            if (edge as usize) >= shi - slo {
-                bail!(
-                    "genome {gid} ckpt {} edge {} out of range (node {} has {} successors)",
-                    cp.step_idx,
-                    edge,
-                    node,
-                    shi - slo
-                );
-            }
-            node = self.succ_values[slo + edge as usize];
-            offset = offset
-                .checked_add(delta)
-                .ok_or_else(|| anyhow::anyhow!("offset overflow genome {gid}"))?;
-            step_idx = cp.step_idx;
-        }
-
-        // Emit the resumed step IF in window. Stop if the caller says so.
-        if offset < end
-            && !emit(PathStep {
-                unitig_id: node >> 1,
-                is_reverse: (node & 1) == 1,
-                genome_offset: offset,
-            })
-        {
-            return Ok((name, genome_length));
-        }
-        // Walk forward.
-        step_idx += 1;
-        while step_idx < num_steps as u32 && pp < stream_end {
-            let (edge, np) = read_varint(blob, pp)?;
-            pp = np;
-            let (delta, np) = read_varint(blob, pp)?;
-            pp = np;
-            let slo = self.succ_offsets[node as usize] as usize;
-            let shi = self.succ_offsets[node as usize + 1] as usize;
-            if (edge as usize) >= shi - slo {
-                bail!(
-                    "genome {gid} step {} edge {} out of range",
-                    step_idx,
-                    edge
-                );
-            }
-            node = self.succ_values[slo + edge as usize];
-            offset = offset
-                .checked_add(delta)
-                .ok_or_else(|| anyhow::anyhow!("offset overflow genome {gid}"))?;
-            if offset >= end {
-                break;
-            }
-            if !emit(PathStep {
-                unitig_id: node >> 1,
-                is_reverse: (node & 1) == 1,
-                genome_offset: offset,
-            }) {
-                return Ok((name, genome_length));
-            }
-            step_idx += 1;
-        }
-
-        Ok((name, genome_length))
+        walk_blob(blob, &self.succ_offsets, &self.succ_values, start, end, emit)
+            .with_context(|| format!("genome {gid}"))
     }
+}
+
+/// Walk one v4 genome blob against a borrowed CSR successor table.
+///
+/// Split out of [`MmapPathIndexV4::walk_genome`] so readers that hold the
+/// blob somewhere other than an mmap — notably the Zarr backend, which
+/// fetches blobs as chunked byte ranges — decode with exactly the same code
+/// instead of a second transcription of the format.
+pub fn walk_blob<F: FnMut(PathStep) -> bool>(
+    blob: &[u8],
+    succ_offsets: &[u64],
+    succ_values: &[u32],
+    start: u64,
+    end: u64,
+    mut emit: F,
+) -> Result<(String, u64)> {
+    let mut p = 0usize;
+    let (name_len, np) = read_varint(blob, p)?;
+    p = np;
+    if p + name_len as usize > blob.len() {
+        bail!("name overruns blob");
+    }
+    let name = std::str::from_utf8(&blob[p..p + name_len as usize])
+        .with_context(|| format!("name not UTF-8"))?
+        .to_owned();
+    p += name_len as usize;
+
+    let (genome_length, np) = read_varint(blob, p)?;
+    p = np;
+    let (num_steps, np) = read_varint(blob, p)?;
+    p = np;
+    let (num_checkpoints, np) = read_varint(blob, p)?;
+    p = np;
+    let (stream_size, np) = read_varint(blob, p)?;
+    p = np;
+
+    if num_steps == 0 {
+        return Ok((name, genome_length));
+    }
+    if num_checkpoints == 0 {
+        bail!("non-empty path with zero checkpoints");
+    }
+
+    // Decode checkpoint table.
+    struct CP {
+        step_idx: u32,
+        genome_offset: u64,
+        node: u32,
+        stream_pos: u64,
+    }
+    let mut ckpts: Vec<CP> = Vec::with_capacity(num_checkpoints as usize);
+    for _ in 0..num_checkpoints {
+        let (si, np) = read_varint(blob, p)?;
+        p = np;
+        let (go, np) = read_varint(blob, p)?;
+        p = np;
+        let (nd, np) = read_varint(blob, p)?;
+        p = np;
+        let (sp, np) = read_varint(blob, p)?;
+        p = np;
+        ckpts.push(CP {
+            step_idx: si as u32,
+            genome_offset: go,
+            node: nd as u32,
+            stream_pos: sp,
+        });
+    }
+    let stream_start = p;
+    let stream_end = stream_start + stream_size as usize;
+    if stream_end > blob.len() {
+        bail!("stream overruns blob");
+    }
+
+    // Find the latest checkpoint with genome_offset <= start.
+    // partition_point returns the first idx where pred is FALSE; we want
+    // the last where it's TRUE.
+    let cp_idx = ckpts
+        .partition_point(|c| c.genome_offset <= start)
+        .saturating_sub(1);
+    let cp = &ckpts[cp_idx];
+
+    // The checkpoint's `stream_pos` is where step `step_idx`'s record
+    // starts. For step 0 (the first step) this is the first_node/first_off
+    // pair; for step >0 this is the (edge, delta) pair to step_idx.
+    let mut pp = stream_start + cp.stream_pos as usize;
+    let mut node;
+    let mut offset;
+    let mut step_idx;
+
+    if cp.step_idx == 0 {
+        // Read first step from full encoding.
+        let (fn_, np) = read_varint(blob, pp)?;
+        pp = np;
+        let (fo, np) = read_varint(blob, pp)?;
+        pp = np;
+        node = fn_ as u32;
+        offset = fo;
+        step_idx = 0u32;
+    } else {
+        // Resume from the recorded (prev_node, prev_off) and consume the
+        // (edge, delta) at stream_pos to advance to step_idx.
+        node = cp.node;
+        offset = cp.genome_offset;
+        // To reach step_idx we'd consume one (edge, delta) — but the
+        // checkpoint already stores (node, offset) AT step_idx, with
+        // stream_pos pointing to step_idx's record. So actually the state
+        // recorded IS step_idx; stream_pos is where step_idx's data lives.
+        // The "checkpoint records prev_node/prev_off" path was the
+        // build-time view. At read time we treat the checkpoint as: "step
+        // step_idx has node=cp.node, offset=cp.genome_offset, and its
+        // record is at stream_pos" — same as step 0's special encoding.
+        //
+        // The writer's chosen layout: for step_idx >= 1 the record at
+        // stream_pos is (edge, delta) that takes (prev_node, prev_off) TO
+        // (node, offset). The checkpoint stores prev_node/prev_off so we
+        // must apply the record to obtain step_idx's data.
+        let (edge, np) = read_varint(blob, pp)?;
+        pp = np;
+        let (delta, np) = read_varint(blob, pp)?;
+        pp = np;
+        let slo = succ_offsets[node as usize] as usize;
+        let shi = succ_offsets[node as usize + 1] as usize;
+        if (edge as usize) >= shi - slo {
+            bail!(
+                "ckpt {} edge {} out of range (node {} has {} successors)",
+                cp.step_idx,
+                edge,
+                node,
+                shi - slo
+            );
+        }
+        node = succ_values[slo + edge as usize];
+        offset = offset
+            .checked_add(delta)
+            .ok_or_else(|| anyhow::anyhow!("offset overflow"))?;
+        step_idx = cp.step_idx;
+    }
+
+    // Emit the resumed step IF in window. Stop if the caller says so.
+    if offset < end
+        && !emit(PathStep {
+            unitig_id: node >> 1,
+            is_reverse: (node & 1) == 1,
+            genome_offset: offset,
+        })
+    {
+        return Ok((name, genome_length));
+    }
+    // Walk forward.
+    step_idx += 1;
+    while step_idx < num_steps as u32 && pp < stream_end {
+        let (edge, np) = read_varint(blob, pp)?;
+        pp = np;
+        let (delta, np) = read_varint(blob, pp)?;
+        pp = np;
+        let slo = succ_offsets[node as usize] as usize;
+        let shi = succ_offsets[node as usize + 1] as usize;
+        if (edge as usize) >= shi - slo {
+            bail!(
+                "step {} edge {} out of range",
+                step_idx,
+                edge
+            );
+        }
+        node = succ_values[slo + edge as usize];
+        offset = offset
+            .checked_add(delta)
+            .ok_or_else(|| anyhow::anyhow!("offset overflow"))?;
+        if offset >= end {
+            break;
+        }
+        if !emit(PathStep {
+            unitig_id: node >> 1,
+            is_reverse: (node & 1) == 1,
+            genome_offset: offset,
+        }) {
+            return Ok((name, genome_length));
+        }
+        step_idx += 1;
+    }
+
+    Ok((name, genome_length))
+}
+
+/// Decode a whole v4 genome blob into `(name, genome_length, steps)`.
+/// Convenience wrapper over [`walk_blob`] for callers that want the full path.
+pub fn decode_blob(
+    blob: &[u8],
+    succ_offsets: &[u64],
+    succ_values: &[u32],
+) -> Result<(String, u64, Vec<PathStep>)> {
+    let mut steps: Vec<PathStep> = Vec::new();
+    let (name, genome_length) = walk_blob(blob, succ_offsets, succ_values, 0, u64::MAX, |s| {
+        steps.push(s);
+        true
+    })?;
+    Ok((name, genome_length, steps))
 }
 
 /// True if `path` starts with the v4 magic.
@@ -989,6 +1057,69 @@ mod tests {
             let a = r3.get_path(g.genome_id)?.unwrap();
             let b = r4.get_path(g.genome_id)?.unwrap();
             assert_same(&a, &b);
+        }
+        Ok(())
+    }
+
+    /// v2 is what `build_path_index` writes, so this is the conversion that
+    /// runs on every fresh index. Every step must survive it exactly.
+    #[test]
+    fn migrate_v2_to_v4_matches() -> Result<()> {
+        use crate::index::paths_v2::{MmapPathIndex, PathV2Writer};
+        let tmp = tempfile::tempdir()?;
+        let v2 = tmp.path().join("v2.bin");
+        let v4 = tmp.path().join("v4.bin");
+        let genomes = vec![
+            make_genome(0, "a", 1),
+            make_genome(1, "b", CHECKPOINT_INTERVAL * 2 + 33),
+            make_genome(2, "c", 700),
+        ];
+        let mut w = PathV2Writer::create(&v2, genomes.len() as u64)?;
+        for g in &genomes {
+            w.write_genome(g)?;
+        }
+        w.finish()?;
+
+        let stats = migrate_v2_to_v4(&v2, &v4)?;
+        assert_eq!(stats.num_genomes, genomes.len() as u64);
+        assert!(stats.new_size > 0);
+
+        let r2 = MmapPathIndex::open(&v2)?;
+        let r4 = MmapPathIndexV4::open(&v4)?;
+        for g in &genomes {
+            let a = r2.get_path(g.genome_id)?.unwrap();
+            let b = r4.get_path(g.genome_id)?.unwrap();
+            assert_same(&a, &b);
+        }
+        Ok(())
+    }
+
+    /// A genome with no steps must survive the conversion too — it is the
+    /// degenerate case the offset table is easiest to get wrong on.
+    #[test]
+    fn migrate_v2_to_v4_handles_empty_genome() -> Result<()> {
+        use crate::index::paths_v2::{MmapPathIndex, PathV2Writer};
+        let tmp = tempfile::tempdir()?;
+        let v2 = tmp.path().join("v2.bin");
+        let v4 = tmp.path().join("v4.bin");
+        let genomes = vec![
+            make_genome(0, "empty", 0),
+            make_genome(1, "nonempty", 12),
+        ];
+        let mut w = PathV2Writer::create(&v2, genomes.len() as u64)?;
+        for g in &genomes {
+            w.write_genome(g)?;
+        }
+        w.finish()?;
+
+        migrate_v2_to_v4(&v2, &v4)?;
+        let r2 = MmapPathIndex::open(&v2)?;
+        let r4 = MmapPathIndexV4::open(&v4)?;
+        for g in &genomes {
+            assert_same(
+                &r2.get_path(g.genome_id)?.unwrap(),
+                &r4.get_path(g.genome_id)?.unwrap(),
+            );
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 pub mod auto_batch;
 pub mod color;
+pub mod color_codec;
 pub mod dbg;
 pub mod fm;
 pub mod ggcat_colors;
@@ -8,6 +9,7 @@ pub mod paths;
 pub mod paths_v2;
 pub mod paths_v3;
 pub mod paths_v4;
+pub mod paths_v5;
 pub mod specificity;
 pub mod unitig;
 pub mod update;
@@ -119,6 +121,7 @@ pub fn build_index_with_options(
     // Step 5: Build genome path index
     log::info!("Step 5/5: Building genome path index...");
     paths::build_path_index(genome_dir, &unitigs, output_dir, kmer_size)?;
+    paths::compress_path_index(output_dir)?;
 
     // Step 6: Build specificity index (private unitig sets per genome)
     log::info!("Step 6: Building specificity index...");

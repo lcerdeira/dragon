@@ -52,6 +52,12 @@ pub enum PathIndex {
     /// Supports `iter_window` (fast windowed decode) and `find_unitig_steps`
     /// (early-exit anchor lookup) without materialising the full path.
     MmapV4(std::sync::Arc<crate::index::paths_v4::MmapPathIndexV4>),
+    /// Lazy v5 view: v4 layout with the step blobs grouped into
+    /// zstd-compressed blocks. ~6x smaller on disk than v4 on redundant
+    /// single-species collections; a query decompresses only the block it
+    /// touches. No per-genome anchor index, so `find_unitig_steps` falls back
+    /// to a full decode.
+    MmapV5(std::sync::Arc<crate::index::paths_v5::MmapPathIndexV5>),
 }
 
 /// Bincode-friendly shadow type for the legacy on-disk format. Keeping the
@@ -77,6 +83,7 @@ impl PathIndex {
             Self::Mmap(m) => m.get_path(genome_id).ok().flatten(),
             Self::MmapV3(m) => m.get_path(genome_id).ok().flatten(),
             Self::MmapV4(m) => m.get_path(genome_id).ok().flatten(),
+            Self::MmapV5(m) => m.get_path(genome_id).ok().flatten(),
         }
     }
 
@@ -86,6 +93,7 @@ impl PathIndex {
             Self::Mmap(m) => m.num_genomes() as usize,
             Self::MmapV3(m) => m.num_genomes() as usize,
             Self::MmapV4(m) => m.num_genomes() as usize,
+            Self::MmapV5(m) => m.num_genomes() as usize,
         }
     }
 
@@ -94,6 +102,7 @@ impl PathIndex {
     pub fn genome_meta(&self, genome_id: u32) -> Option<(String, u64)> {
         match self {
             Self::MmapV4(m) => m.genome_meta(genome_id).ok().flatten(),
+            Self::MmapV5(m) => m.genome_meta(genome_id).ok().flatten(),
             other => other
                 .get_path(genome_id)
                 .map(|g| (g.genome_name, g.genome_length)),
@@ -111,6 +120,9 @@ impl PathIndex {
     pub fn iter_window(&self, genome_id: u32, start: u64, end: u64) -> Vec<PathStep> {
         match self {
             Self::MmapV4(m) => m
+                .iter_window(genome_id, start, end)
+                .unwrap_or_default(),
+            Self::MmapV5(m) => m
                 .iter_window(genome_id, start, end)
                 .unwrap_or_default(),
             other => other
@@ -163,6 +175,7 @@ impl PathIndex {
     pub fn unitig_successor_degree(&self, unitig_id: u32) -> u32 {
         match self {
             PathIndex::MmapV4(idx) => idx.unitig_successor_degree(unitig_id),
+            PathIndex::MmapV5(idx) => idx.unitig_successor_degree(unitig_id),
             _ => 0, // not available for v2/v3/Eager
         }
     }
@@ -184,6 +197,11 @@ impl PathIndex {
                 Box::new((0..n).filter_map(move |gid| m.get_path(gid as u32).ok().flatten()))
             }
             Self::MmapV4(m) => {
+                let n = m.num_genomes();
+                let m = m.clone();
+                Box::new((0..n).filter_map(move |gid| m.get_path(gid as u32).ok().flatten()))
+            }
+            Self::MmapV5(m) => {
                 let n = m.num_genomes();
                 let m = m.clone();
                 Box::new((0..n).filter_map(move |gid| m.get_path(gid as u32).ok().flatten()))
@@ -523,7 +541,93 @@ pub fn build_path_index(
             0.0
         }
     );
+    // The walk is streamed as v2, which stores an absolute unitig id per step.
+    // v4 re-encodes each step as an index into the predecessor's successor
+    // list — typically 0-3, so one byte instead of ~3.2 — and adds the
+    // checkpoint table that `iter_window` needs for windowed decoding.
+    // Converting here means a freshly built index is compact without the
+    // manual v2 -> v3 -> v4 migration-binary hop.
+    //
     log::info!("Path index saved to {:?}", path_file);
+    Ok(())
+}
+
+/// Compress a freshly built v2 `paths.bin` in place. v4 re-encodes each step
+/// as an index into the predecessor's successor list (one byte instead of
+/// ~3.2) with a checkpoint table for windowed decode; v5 then groups the
+/// per-genome blobs into zstd blocks, capturing the cross-genome redundancy
+/// that per-genome encoding leaves on the table (6x on a real S. aureus
+/// shard). v5 is the default.
+///
+/// Escape hatches for bisecting or for consumers that only read older formats:
+/// DRAGON_PATHS_V2=1 keeps raw v2; DRAGON_PATHS_V4=1 stops at v4. Called by the
+/// index builder after `build_path_index`; kept separate so `build_path_index`
+/// itself always writes plain v2.
+pub fn compress_path_index(index_dir: &Path) -> Result<()> {
+    let path_file = index_dir.join("paths.bin");
+    if std::env::var("DRAGON_PATHS_V2").is_ok() {
+        log::info!("DRAGON_PATHS_V2 set — leaving path index as v2");
+        return Ok(());
+    }
+    compact_paths_to_v4(&path_file)?;
+    if std::env::var("DRAGON_PATHS_V4").is_err() {
+        compact_paths_v4_to_v5(&path_file)?;
+    }
+    Ok(())
+}
+
+/// Re-encode a v4 `paths.bin` in place as v5 (block-compressed), via a
+/// temporary file installed atomically once it reopens cleanly.
+fn compact_paths_v4_to_v5(path_file: &Path) -> Result<()> {
+    let tmp = path_file.with_extension("bin.v5.tmp");
+    let block = crate::index::paths_v5::DEFAULT_BLOCK_GENOMES;
+    let stats = crate::index::paths_v5::migrate_v4_to_v5(path_file, &tmp, block)
+        .with_context(|| format!("block-compress {path_file:?} as v5"))?;
+
+    if stats.new_size == 0 {
+        anyhow::bail!("v5 re-encoding produced an empty file for {path_file:?}");
+    }
+    crate::index::paths_v5::MmapPathIndexV5::open(&tmp)
+        .with_context(|| format!("verify re-encoded {tmp:?}"))?;
+
+    std::fs::rename(&tmp, path_file)
+        .with_context(|| format!("install {tmp:?} as {path_file:?}"))?;
+
+    log::info!(
+        "Path index re-encoded v4 -> v5: {:.2} GB -> {:.2} GB ({:.2}x smaller, block={})",
+        stats.old_size as f64 / 1e9,
+        stats.new_size as f64 / 1e9,
+        stats.old_size as f64 / stats.new_size.max(1) as f64,
+        stats.block_genomes,
+    );
+    Ok(())
+}
+
+/// Re-encode a v2 `paths.bin` in place as v4, via a temporary file that is
+/// installed atomically. The v2 file is only removed once the v4 file is
+/// complete and has been reopened successfully, so an interrupted run leaves
+/// the original readable.
+fn compact_paths_to_v4(path_file: &Path) -> Result<()> {
+    let tmp = path_file.with_extension("bin.v4.tmp");
+    let stats = crate::index::paths_v4::migrate_v2_to_v4(path_file, &tmp)
+        .with_context(|| format!("re-encode {path_file:?} as v4"))?;
+
+    if stats.new_size == 0 {
+        anyhow::bail!("v4 re-encoding produced an empty file for {path_file:?}");
+    }
+    // Prove the result is readable before discarding the v2 original.
+    crate::index::paths_v4::MmapPathIndexV4::open(&tmp)
+        .with_context(|| format!("verify re-encoded {tmp:?}"))?;
+
+    std::fs::rename(&tmp, path_file)
+        .with_context(|| format!("install {tmp:?} as {path_file:?}"))?;
+
+    log::info!(
+        "Path index re-encoded v2 -> v4: {:.2} GB -> {:.2} GB ({:.2}x smaller)",
+        stats.old_size as f64 / 1e9,
+        stats.new_size as f64 / 1e9,
+        stats.old_size as f64 / stats.new_size.max(1) as f64,
+    );
     Ok(())
 }
 
@@ -539,7 +643,10 @@ pub fn build_path_index(
 ///     first.
 pub fn load_path_index(index_dir: &Path) -> Result<PathIndex> {
     let path_file = index_dir.join("paths.bin");
-    if crate::index::paths_v4::is_v4(&path_file)? {
+    if crate::index::paths_v5::is_v5(&path_file)? {
+        let mmap_idx = crate::index::paths_v5::MmapPathIndexV5::open(&path_file)?;
+        Ok(PathIndex::MmapV5(std::sync::Arc::new(mmap_idx)))
+    } else if crate::index::paths_v4::is_v4(&path_file)? {
         let mmap_idx = crate::index::paths_v4::MmapPathIndexV4::open(&path_file)?;
         Ok(PathIndex::MmapV4(std::sync::Arc::new(mmap_idx)))
     } else if crate::index::paths_v3::is_v3(&path_file)? {
