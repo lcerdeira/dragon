@@ -42,7 +42,9 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "i18n"))
+sys.path.insert(0, str(Path(__file__).parent))
 from strings import LANGUAGES, DEFAULT, t  # noqa: E402
+from search_view import hits_table, overview_svg, parse_blast7  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ARGS = None
@@ -110,6 +112,14 @@ footer{color:var(--muted);font-size:12.5px;margin-top:22px;display:flex;
 .langbar a{color:var(--muted);text-decoration:none;font-size:13px;padding:3px 8px;
   border-radius:6px;border:1px solid transparent}
 .langbar a[aria-current=true]{color:var(--fg);border-color:var(--line);background:var(--card);font-weight:600}
+.nav{display:flex;gap:6px;margin:0 0 22px}
+.nav a{font-size:14px;font-weight:560;text-decoration:none;color:var(--muted);
+  padding:7px 14px;border-radius:9px;border:1px solid transparent}
+.nav a[aria-current=page]{color:var(--fg);background:var(--card);border-color:var(--line)}
+textarea{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--fg);
+  background:var(--card);border:1px solid var(--line);border-radius:8px;padding:11px;
+  width:100%;min-height:150px;resize:vertical}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
 .err{background:var(--r-bg);color:var(--r-fg);border-radius:9px;padding:14px 16px;font-size:14px}
 pre{white-space:pre-wrap;font-size:12.5px;margin:8px 0 0}
 """
@@ -167,12 +177,19 @@ def form(lang, error=None):
         modes += (f'<label class="radio"><input type="radio" name="mode" '
                   f'value="{val}"{checked}><span><b>{html.escape(t(lang,key))}</b></span></label>')
     err = f'<div class="err">{html.escape(error)}</div>' if error else ""
+    # A server reachable from the network must not take a filesystem path: that
+    # is arbitrary file read on the host. Typing-by-path stays available only
+    # when the server is bound to loopback, where the path is the user's own.
+    disabled = "" if ARGS.allow_path else " disabled"
+    path_note = "" if ARGS.allow_path else (
+        f'<p class="hint">{html.escape(t(lang, "path_disabled"))}</p>')
     return f"""{err}
 <form method="post" action="/run?lang={lang}">
   <div class="card">
     <div class="step">{html.escape(t(lang,'step_input'))}</div>
     <label for="path">{html.escape(t(lang,'input_hint'))}</label>
-    <input type="text" id="path" name="path" placeholder="/path/to/sample.fastq.gz" required>
+    <input type="text" id="path" name="path" placeholder="/path/to/sample.fastq.gz"
+           required{disabled}>{path_note}
     <label>{html.escape(t(lang,'input_mode'))}</label>
     <div class="radios">{modes}</div>
     <p class="hint">{html.escape(t(lang,'mode_help'))}</p>
@@ -255,6 +272,155 @@ def render_report(lang, row, catalogue, engine):
     return "".join(parts)
 
 
+def indices():
+    """Searchable Dragon indices, from --index-dir. Each is a directory
+    containing fm_index.bin; its name is what the user picks."""
+    out = []
+    for d in ARGS.index_dir:
+        p = Path(d)
+        if (p / "fm_index.bin").exists():
+            out.append((str(p), p.name))
+        elif p.is_dir():
+            for sub in sorted(p.iterdir()):
+                if (sub / "fm_index.bin").exists():
+                    out.append((str(sub), sub.name))
+    return out
+
+
+def nav(lang, current):
+    items = [("/", "nav_type"), ("/search", "nav_search")]
+    return '<nav class="nav">' + "".join(
+        f'<a href="{href}?lang={lang}" aria-current="{"page" if href == current else "false"}">'
+        f"{html.escape(t(lang, key))}</a>" for href, key in items
+    ) + "</nav>"
+
+
+def search_form(lang, seq="", error=None):
+    idx = "".join(f'<option value="{html.escape(p)}">{html.escape(n)}</option>'
+                  for p, n in indices()) or '<option value="">—</option>'
+    err = f'<div class="err">{html.escape(error)}</div>' if error else ""
+    return f"""{err}
+<form method="post" action="/search?lang={lang}">
+  <div class="card">
+    <div class="step">{html.escape(t(lang,'search_title'))}</div>
+    <label for="seq">{html.escape(t(lang,'search_hint'))}</label>
+    <textarea id="seq" name="seq" spellcheck="false"
+      placeholder="ATGACCGAT…">{html.escape(seq)}</textarea>
+    <label for="idx">{html.escape(t(lang,'search_index'))}</label>
+    <select id="idx" name="index">{idx}</select>
+  </div>
+  <button type="submit">{html.escape(t(lang,'search_run'))}</button>
+</form>"""
+
+
+def clean_sequence(raw):
+    """Accept FASTA or bare sequence; return (name, residues)."""
+    name, buf = "query", []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            name = line[1:].split()[0] or "query"
+            continue
+        buf.append("".join(c for c in line if c.isalpha() or c == "-"))
+    return name, "".join(buf).upper().replace("-", "")
+
+
+def genome_meta(targets):
+    """Collection-level facts for the hit genomes, looked up — never realigned.
+
+    This is what a surveillance index can do that BLAST cannot: the collection
+    already knows each genome's species and which resistance genes it carries,
+    so the hit table can say so without a second pass over the sequence.
+    Silently returns nothing when the metadata is not present, because the
+    search itself must not depend on it.
+    """
+    if not ARGS.metadata or not targets:
+        return {}
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        return {}
+    meta = {}
+    base = Path(ARGS.metadata)
+    want = set(targets)
+    asm = base / "assembly.parquet"
+    if asm.exists():
+        try:
+            pf = pq.ParquetFile(asm)
+            for b in pf.iter_batches(batch_size=200_000,
+                                     columns=["sample_accession", "sylph_species"]):
+                d = b.to_pydict()
+                for acc, sp in zip(d["sample_accession"], d["sylph_species"]):
+                    if acc in want and sp:
+                        meta.setdefault(acc, {})["species"] = sp
+                if len(meta) >= len(want):
+                    break
+        except Exception:
+            pass
+    amr = base / "amrfinderplus.parquet"
+    if amr.exists():
+        try:
+            pf = pq.ParquetFile(amr)
+            carried = {}
+            for b in pf.iter_batches(batch_size=200_000,
+                                     columns=["Name", "Gene symbol"]):
+                d = b.to_pydict()
+                for n, g in zip(d["Name"], d["Gene symbol"]):
+                    if n in want and g:
+                        carried.setdefault(n, set()).add(g)
+            for n, gs in carried.items():
+                top = sorted(gs)[:6]
+                meta.setdefault(n, {})["amr"] = ", ".join(top) + ("…" if len(gs) > 6 else "")
+        except Exception:
+            pass
+    return meta
+
+
+def run_search(seq_text, index_dir):
+    name, seq = clean_sequence(seq_text)
+    if not seq:
+        raise RuntimeError("EMPTY")
+    if len(seq) > ARGS.max_query:
+        raise RuntimeError("TOOLONG")
+    with tempfile.TemporaryDirectory() as tmp:
+        q = os.path.join(tmp, "q.fa")
+        with open(q, "w") as fh:
+            fh.write(f">{name}\n{seq}\n")
+        out = os.path.join(tmp, "hits.tsv")
+        cmd = [ARGS.dragon, "search", "-i", index_dir, "-q", q, "-o", out,
+               "-f", "blast7", "-j", "4", "--max-target-seqs", "50",
+               "--min-identity", "0.0", "--min-query-coverage", "0.0"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=ARGS.timeout)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout)[-900:])
+        hits = parse_blast7(open(out).read() if os.path.exists(out) else "")
+    for h in hits:
+        h["qcov"] = 100.0 * (h["qend"] - h["qstart"]) / max(len(seq), 1)
+    return name, seq, hits
+
+
+def render_search(lang, name, seq, hits, index_name):
+    if not hits:
+        return (f'<div class="card"><div class="step">'
+                f'{html.escape(t(lang,"search_results"))}</div>'
+                f'<span class="pill p-n">{html.escape(t(lang,"search_none"))}</span></div>')
+    meta = genome_meta([h["target"] for h in hits[:25]])
+    parts = [f'<div class="card"><div class="step">'
+             f'{html.escape(t(lang,"search_results"))} — {len(hits)}</div>',
+             f'<p class="hint"><code>{html.escape(name)}</code> · {len(seq)} bp · '
+             f'{html.escape(index_name)}</p>',
+             f"<h2>{html.escape(t(lang,'search_overview'))}</h2>",
+             overview_svg(len(seq), hits),
+             f"<h2>{html.escape(t(lang,'search_results'))}</h2>",
+             hits_table(hits[:50], t, lang, meta)]
+    if meta:
+        parts.append(f'<p class="hint">{html.escape(t(lang,"search_meta_note"))}</p>')
+    parts.append("</div>")
+    return "".join(parts)
+
+
 def run_dragon(path, catalogue, mode):
     """Index the input and type it. Returns (row_dict, engine_version)."""
     dragon = ARGS.dragon
@@ -295,6 +461,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorised(self, qs):
+        """Token check. Only meaningful when bound off-loopback; see main()."""
+        if not ARGS.token:
+            return True
+        given = (qs.get("token") or [""])[0]
+        hdr = self.headers.get("Authorization", "")
+        if hdr.startswith("Bearer "):
+            given = hdr[7:]
+        # Constant-time compare: a timing-distinguishable check on a shared
+        # secret is worth avoiding even on a small deployment.
+        import hmac
+        return hmac.compare_digest(given, ARGS.token)
+
     def _lang(self, qs):
         l = (qs.get("lang") or [DEFAULT])[0]
         return l if l in LANGUAGES else DEFAULT
@@ -303,27 +482,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         lang = self._lang(qs)
+        if not self._authorised(qs):
+            self._send(page(lang, '<div class="err">403</div>'), 403)
+            return
         if u.path in ("/", "/index.html"):
-            self._send(page(lang, form(lang)))
+            self._send(page(lang, nav(lang, "/") + form(lang)))
+        elif u.path == "/search":
+            self._send(page(lang, nav(lang, "/search") + search_form(lang)))
+        elif u.path == "/healthz":
+            self._send("ok")
         else:
-            self._send(page(lang, f'<div class="err">404</div>'), 404)
+            self._send(page(lang, '<div class="err">404</div>'), 404)
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         lang = self._lang(qs)
+        if not self._authorised(qs):
+            self._send(page(lang, '<div class="err">403</div>'), 403)
+            return
         n = int(self.headers.get("Content-Length") or 0)
+        if n > ARGS.max_body:
+            self._send(page(lang, '<div class="err">413</div>'), 413)
+            return
         f = urllib.parse.parse_qs(self.rfile.read(n).decode())
+
+        if u.path == "/search":
+            seq = (f.get("seq") or [""])[0]
+            idx = (f.get("index") or [""])[0]
+            try:
+                name, cleaned, hits = run_search(seq, idx)
+                body = nav(lang, "/search") + render_search(
+                    lang, name, cleaned, hits, os.path.basename(idx))
+                self._send(page(lang, body))
+            except RuntimeError as e:
+                key = {"EMPTY": "search_seq_required",
+                       "TOOLONG": "search_too_long"}.get(str(e))
+                msg = t(lang, key) if key else str(e)
+                self._send(page(lang, nav(lang, "/search")
+                                + search_form(lang, seq, msg)), 400)
+            except Exception as e:
+                self._send(page(lang, nav(lang, "/search")
+                                + search_form(lang, seq, str(e))), 500)
+            return
+
         path = (f.get("path") or [""])[0].strip()
         cat = (f.get("catalogue") or [""])[0]
         mode = (f.get("mode") or ["clinical"])[0]
         try:
+            if not ARGS.allow_path:
+                raise RuntimeError(t(lang, "path_disabled"))
             row, engine = run_dragon(path, cat, mode)
-            self._send(page(lang, render_report(lang, row, cat, engine)))
+            self._send(page(lang, nav(lang, "/")
+                            + render_report(lang, row, cat, engine)))
         except Exception as e:  # surfaced to the user, not swallowed
             body = (f'<div class="err"><b>{html.escape(t(lang,"error"))}</b>'
                     f"<pre>{html.escape(str(e))}</pre></div>" + form(lang))
-            self._send(page(lang, body), 500)
+            self._send(page(lang, nav(lang, "/") + body), 500)
 
     def log_message(self, *a):
         pass
@@ -331,16 +546,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     global ARGS
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="Thundera web interface. Binds to loopback unless told "
+                    "otherwise; off-loopback requires a token.")
     ap.add_argument("--port", type=int, default=8750)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address. Anything other than loopback exposes "
+                         "this to the network and REQUIRES --token.")
+    ap.add_argument("--token", default=os.environ.get("THUNDERA_TOKEN", ""),
+                    help="shared secret required on every request "
+                         "(?token=… or an Authorization: Bearer header). "
+                         "Also read from $THUNDERA_TOKEN so it need not appear "
+                         "in the process list.")
     ap.add_argument("--dragon", default=str(ROOT / "target/release/dragon"))
+    ap.add_argument("--index-dir", action="append", default=[],
+                    help="directory holding a Dragon index, or a directory of "
+                         "them. Repeatable. These are what 'Search sequences' "
+                         "offers.")
+    ap.add_argument("--metadata",
+                    help="directory with the collection's parquet metadata "
+                         "(assembly.parquet, amrfinderplus.parquet). Used to "
+                         "annotate hits by LOOKUP, never by realigning.")
+    ap.add_argument("--max-query", type=int, default=50_000,
+                    help="longest query sequence accepted, in bases")
+    ap.add_argument("--max-body", type=int, default=2_000_000,
+                    help="largest request body accepted, in bytes")
+    ap.add_argument("--timeout", type=int, default=300,
+                    help="seconds before a search is abandoned")
     ARGS = ap.parse_args()
-    cats = catalogues()
-    print(f"Thundera — {len(cats)} catalogues, languages: {', '.join(LANGUAGES)}")
-    print(f"  engine: {ARGS.dragon}")
-    print(f"  open:   http://127.0.0.1:{ARGS.port}/")
-    # Bind to loopback only: patient sequence must not be served to the network.
-    with socketserver.ThreadingTCPServer(("127.0.0.1", ARGS.port), Handler) as srv:
+
+    loopback = ARGS.host in ("127.0.0.1", "::1", "localhost")
+    # Typing-by-path reads a file the server can see. That is the user's own
+    # file on a loopback bind, and an arbitrary file on the host otherwise.
+    ARGS.allow_path = loopback
+    if not loopback and not ARGS.token:
+        sys.exit(
+            "refusing to bind to a network address without --token.\n"
+            "This server runs Dragon subprocesses on request; unauthenticated "
+            "network exposure is not something to do by accident.\n"
+            "Set --token or $THUNDERA_TOKEN, and put it behind TLS."
+        )
+    cats, idxs = catalogues(), indices()
+    print(f"Thundera — {len(cats)} catalogues, {len(idxs)} searchable indices, "
+          f"languages: {', '.join(LANGUAGES)}")
+    print(f"  engine:   {ARGS.dragon}")
+    print(f"  metadata: {ARGS.metadata or '(none — hits will not be annotated)'}")
+    print(f"  bind:     {ARGS.host}:{ARGS.port}"
+          f"{'' if loopback else '  [NETWORK-EXPOSED, token required]'}")
+    print(f"  typing by file path: {'enabled' if ARGS.allow_path else 'DISABLED (not loopback)'}")
+    print(f"  open:     http://{ARGS.host}:{ARGS.port}/")
+    with socketserver.ThreadingTCPServer((ARGS.host, ARGS.port), Handler) as srv:
         srv.allow_reuse_address = True
         try:
             srv.serve_forever()
