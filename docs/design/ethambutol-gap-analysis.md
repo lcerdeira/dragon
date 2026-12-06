@@ -1,0 +1,75 @@
+# Why Dragon's ethambutol sensitivity trails TB-Profiler
+
+TB-Profiler reported 95.8% ethambutol sensitivity against Dragon's 72.2% on the
+same 973 assemblies, and the full CRyPTIC run puts Dragon at **80.6% sensitivity
+/ 95.5% specificity** with a **19.4% very-major-error rate** (n=5,710). That is
+the one drug where a competitor clearly wins, so it needs an explanation rather
+than a caveat.
+
+## Method
+
+For every isolate that is phenotypically ethambutol-resistant but which Dragon
+called susceptible, tabulate what the genome actually carries in the
+ethambutol-relevant genes (*embB*, *embA*, *embC*, *embR*, *ubiA*, *aftB*) and
+how each change was graded. This separates two causes with opposite
+implications: Dragon not *seeing* a variant (our defect) versus Dragon seeing it
+and the WHO catalogue not grading it as resistance-conferring (a catalogue
+difference, where reporting the WHO grade is arguably the more faithful
+behaviour). Script: `scripts/emb_gap.py`.
+
+## Result
+
+Of 1,285 ethambutol-resistant isolates with a typing result, 1,036 were called
+resistant and **249 were missed**. Those 249 break down as:
+
+| | n | % of misses | what it means |
+|---|---|---|---|
+| *embB* indel detected, graded *uncertain* | 89 | 35.7% | loss-of-function signal present; WHO does not grade it resistant |
+| Other *embB* change graded *uncertain* / *uncatalogued* / *not associated* | 71 | 28.5% | variant seen and reported, grade does not confer resistance |
+| **No *emb*/*ubiA* change detected at all** | **89** | **35.7%** | **genuine detection gap** |
+
+So **64.3% of the gap is grading, not detection.** Dragon sees a variant in
+those isolates and reports it — including, for 89 of them, an *embB* indel,
+which is a loss-of-function mechanism. The WHO catalogue grades *embB* indels
+`uncertain`, and Dragon honours that. TB-Profiler uses its own catalogue
+(tbdb), which grades some of these as resistant; the difference in reported
+sensitivity is largely a difference in those two catalogues, not in what the
+two tools can detect.
+
+That reframes the comparison. Dragon's lower ethambutol sensitivity is the
+direct, measurable cost of reporting WHO grades faithfully. A tool is free to
+grade *embB* loss-of-function as resistance and gain ~36% sensitivity on this
+drug; it then departs from the published catalogue, and the gain is not
+evidence that it detected more.
+
+The remaining **35.7% (89 isolates) is a real detection gap** and should be
+stated as such. Ethambutol resistance is polygenic — *embA* promoter,
+*embC*–*embA* intergenic, *embR*, *ubiA* — and isolates carrying nothing in the
+genes we query are genuinely beyond the current marker set.
+
+## Two concrete follow-ups
+
+1. **Widen the marker set.** The 89 undetected isolates are the actionable
+   half. Adding the *embA* promoter / *embC-embA* intergenic region and *ubiA*
+   as markers is a catalogue change, not a code change, and is directly
+   testable against this same truth set.
+
+2. **A narrow reporting artefact to fix.** Among the missed isolates, 72 show
+   spurious amino-acid calls in the first few codons (`embB_M1T`, `T2R`, `Q3R`,
+   `C4S`, `A5G`), and every one co-occurs with an *embB* indel — none occurs
+   alone. They are consequences of an indel at the marker's 5′ end, not
+   independent start-codon mutations: `indel_runs` classifies a gap run at
+   reference position 0 as extraction padding (correctly, to avoid the padding
+   trap that once suppressed every call), so it does not trigger downstream
+   suppression, and the first codons are then translated across the shift.
+
+   These calls are graded `Uncatalogued`, so they create no false resistance —
+   the cost is report noise, not a wrong answer. Worth fixing for a clean
+   clinician report; not urgent.
+
+## What this does NOT say
+
+It does not say Dragon is better at ethambutol. It says the headline sensitivity
+difference is mostly explained by catalogue grading, that ~36% of it is a real
+marker-coverage gap on a polygenic resistance, and that both halves are now
+quantified instead of asserted.
