@@ -104,6 +104,10 @@ pub fn interpret_noncoding(marker: &Marker, diffs: &[NucDiff]) -> Vec<Resistance
 pub struct StructuralObs {
     /// Marker coverage fell below the presence threshold (whole-gene loss).
     pub marker_absent: bool,
+    /// The marker aligned at adequate coverage and identity — i.e. the gene is
+    /// carried. Drives `gene_presence` rules for acquired resistance genes.
+    /// Unlike `marker_absent`, this is meaningful in every input mode.
+    pub marker_present: bool,
     /// A frameshift was detected within the marker.
     pub frameshift: bool,
     /// A premature stop codon was introduced.
@@ -122,6 +126,7 @@ pub fn interpret_structural(
         let Some(event) = rule.event else { continue };
         let fired = match event {
             StructuralEvent::GeneDeletion => obs.marker_absent,
+            StructuralEvent::GenePresence => obs.marker_present,
             StructuralEvent::LargeDeletion => {
                 let min = rule.min_del_len.unwrap_or(50);
                 events
@@ -135,6 +140,7 @@ pub fn interpret_structural(
         if fired {
             let change = match event {
                 StructuralEvent::GeneDeletion => format!("{}_deletion", marker.name),
+                StructuralEvent::GenePresence => format!("{}_present", marker.name),
                 StructuralEvent::AnyIndel => "indel".to_string(),
                 StructuralEvent::Frameshift => "frameshift".to_string(),
                 StructuralEvent::Nonsense => "nonsense".to_string(),

@@ -67,6 +67,21 @@ pub enum StructuralEvent {
     /// The gene/region is absent (coverage below threshold) — e.g. a whole
     /// `katG` deletion → isoniazid resistance.
     GeneDeletion,
+    /// The gene is PRESENT (adequately covered at adequate identity) — the
+    /// mechanism of acquired resistance genes such as `blaCTX-M`, `mecA` or
+    /// `vanA`, where carriage alone confers resistance.
+    ///
+    /// This is the logical inverse of [`StructuralEvent::GeneDeletion`] and is
+    /// what makes an AMRFinderPlus- or ResFinder-style acquired-gene catalogue
+    /// expressible: those catalogues are overwhelmingly presence/absence over
+    /// thousands of gene families, with point mutations layered on top for a
+    /// minority of chromosomal targets.
+    ///
+    /// Note the asymmetry with gene deletion: absence is only interpretable on
+    /// whole-genome input (see [`crate::index::metadata::InputMode`]), whereas
+    /// presence is evidence in every input mode — a gene that aligned is there
+    /// regardless of whether the sequencing was targeted.
+    GenePresence,
     /// A large intragenic deletion (a `Del` run ≥ `min_del_len`).
     LargeDeletion,
     /// Any insertion or deletion within the marker. Corresponds to the WHO

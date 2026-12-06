@@ -333,3 +333,113 @@ fn mycoplasma_catalogues_declare_no_lineage_barcode() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// AMRFinderPlus-derived catalogue: acquired genes AND point mutations
+// ---------------------------------------------------------------------------
+
+fn amrfinder_catalogue() -> Catalogue {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("catalogues/amrfinder/amrfinder_escherichia.toml");
+    Catalogue::from_path(&p).unwrap_or_else(|e| panic!("load {}: {e}", p.display()))
+}
+
+#[test]
+fn amrfinder_catalogue_carries_both_halves_of_resistance_detection() {
+    // The point of this catalogue is that ONE alignment pass covers what
+    // ResFinder and PointFinder do separately: acquired genes whose carriage
+    // confers resistance, plus point mutations in chromosomal targets.
+    let cat = amrfinder_catalogue();
+    let presence = cat
+        .markers
+        .iter()
+        .flat_map(|m| m.rules.iter())
+        .filter(|r| r.event == Some(dragon::typing::catalogue::StructuralEvent::GenePresence))
+        .count();
+    let point = cat
+        .markers
+        .iter()
+        .flat_map(|m| m.rules.iter())
+        .filter(|r| r.hgvs_p.is_some() || r.hgvs_c.is_some())
+        .count();
+    assert!(
+        presence > 500,
+        "expected a large acquired-gene set, got {presence}"
+    );
+    assert!(point > 100, "expected a substantial mutation set, got {point}");
+    // Every rule must name the drugs it confers resistance to — a resistance
+    // call with no drug is not actionable.
+    for m in &cat.markers {
+        for r in &m.rules {
+            assert!(
+                !r.drugs.is_empty(),
+                "{}: rule with no drugs",
+                m.name
+            );
+        }
+    }
+}
+
+#[test]
+fn amrfinder_acquired_gene_presence_is_called() {
+    // An acquired gene confers resistance by being carried. Typing its own
+    // reference sequence against itself must therefore produce a resistance
+    // call — this is the inverse of the gene-deletion path and was a new
+    // structural event.
+    use dragon::index::metadata::InputMode;
+    use dragon::io::paf::PafRecord;
+    use dragon::typing::catalogue::StructuralEvent;
+    use dragon::typing::{report::build_report_with_mode, TypingWire};
+
+    let cat = amrfinder_catalogue();
+    let marker = cat
+        .markers
+        .iter()
+        .find(|m| {
+            m.rules
+                .iter()
+                .any(|r| r.event == Some(StructuralEvent::GenePresence))
+        })
+        .expect("an acquired-gene marker");
+
+    let wire = TypingWire {
+        marker: marker.name.clone(),
+        aa: Vec::new(),
+        res: Vec::new(),
+        bc: Vec::new(),
+        frameshift: false,
+        sv: Vec::new(),
+    };
+    let qlen = marker.ref_cds.len();
+    let rec = PafRecord {
+        query_name: marker.name.clone(),
+        query_len: qlen,
+        query_start: 0,
+        query_end: qlen,
+        strand: '+',
+        target_name: "g1".to_string(),
+        target_len: qlen,
+        target_start: 0,
+        target_end: qlen,
+        num_matches: qlen,
+        alignment_len: qlen,
+        mapq: 60,
+        tags: vec![wire.to_tag()],
+    };
+
+    // Presence is evidence in EVERY input mode: a gene that aligned is carried
+    // whether the run was a whole genome, an amplicon panel or a clinical
+    // specimen. (Contrast gene DELETION, which only assembly input licenses.)
+    for mode in [InputMode::Assembly, InputMode::Amplicon, InputMode::Clinical] {
+        let report = build_report_with_mode(&[rec.clone()], &cat, mode);
+        let g = &report.genomes[0];
+        assert!(
+            g.resistance
+                .iter()
+                .any(|r| r.change == format!("{}_present", marker.name)),
+            "{mode:?}: carrying {} must be reported, got {:?}",
+            marker.name,
+            g.resistance
+        );
+    }
+}

@@ -293,7 +293,13 @@ pub fn type_marker_with(
     // (`GeneDeletion`) is a coverage decision made at the search layer, so it
     // is left false here and applied by the report stage.
     let obs = interpret::StructuralObs {
+        // Presence and absence are both COVERAGE decisions, and coverage is
+        // only known at the search/report layer — `type_marker` runs per
+        // aligned marker and cannot see whether that alignment met the
+        // presence threshold. Both are therefore left false here and resolved
+        // in `build_report`.
         marker_absent: false,
+        marker_present: false,
         frameshift: indel_effect == IndelEffect::Frameshift,
         nonsense: aa_changes.iter().any(|c| c.is_nonsense()),
         // NOT `any indel in nuc_diffs` — that includes the global alignment's

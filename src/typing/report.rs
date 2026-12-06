@@ -153,6 +153,7 @@ pub fn build_report_with_mode(
                 };
                 let obs = StructuralObs {
                     marker_absent: true,
+                    marker_present: false,
                     frameshift: false,
                     nonsense: false,
                     any_indel: false,
@@ -187,6 +188,47 @@ pub fn build_report_with_mode(
             // Presence-based speciation still resolves for markers that WERE
             // seen; only the absent ones are withheld.
             gt.speciation = resolve_presence(catalogue, &HashSet::new());
+        }
+
+        // Acquired resistance genes confer resistance by being CARRIED
+        // (blaCTX-M, mecA, vanA…), the inverse of the loss-of-function case
+        // above. This is what makes an AMRFinderPlus-/ResFinder-style
+        // acquired-gene catalogue work, and unlike absence it is valid in
+        // every input mode: a gene that aligned is present whether the run was
+        // a whole genome, an amplicon panel or a clinical specimen.
+        for name in &present_markers {
+            let Some(marker) = catalogue.marker(name) else { continue };
+            if !marker
+                .rules
+                .iter()
+                .any(|r| r.event == Some(StructuralEvent::GenePresence))
+            {
+                continue;
+            }
+            let obs = StructuralObs {
+                marker_absent: false,
+                marker_present: true,
+                frameshift: false,
+                nonsense: false,
+                any_indel: false,
+            };
+            for call in interpret_structural(marker, &[], obs) {
+                let key = (
+                    marker.name.clone(),
+                    call.change.clone(),
+                    call.drugs.join(","),
+                );
+                if seen_res_absent.insert(key) {
+                    gt.resistance.push(ResWire {
+                        marker: call.marker.clone(),
+                        change: call.change.clone(),
+                        drugs: call.drugs.clone(),
+                        grade: call.grade.label().to_string(),
+                        resistant: call.grade.is_resistant(),
+                        source: call.source.clone(),
+                    });
+                }
+            }
         }
 
         // Resistance: collect from all markers, deduping identical calls.
