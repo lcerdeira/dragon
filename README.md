@@ -7,7 +7,7 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19478347.svg)](https://doi.org/10.5281/zenodo.19478347)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.75+-orange.svg)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-289%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-293%20passing-brightgreen.svg)](#testing)
 
 Dragon aligns query sequences (genes, plasmids, long/short reads) against millions of prokaryotic genomes while using dramatically less disk and RAM than existing tools. It also performs **catalogue-driven resistance & lineage typing** ([`dragon type`](#resistance--lineage-typing-dragon-type)) — the engine behind Thundera.
 
@@ -193,12 +193,16 @@ dragon type -i my_index -c catalogues/mycobacterium_tuberculosis.toml -o result
 
 Shipped catalogues (`catalogues/`): *M. tuberculosis* (WHO 2nd-ed., 2,375 rules +
 lineage barcode), *S.* Typhi (QRDR + GenoTyphi), SARS-CoV-2 (nirmatrelvir 3CLpro
-+ Spike), *M. genitalium* (23S macrolide + parC/gyrA fluoroquinolone) and
-*M. pneumoniae* (23S macrolide). It reports resistance (WHO 5-tier grades, plus **uncatalogued**
++ Spike), *M. genitalium* (23S macrolide + parC/gyrA fluoroquinolone),
+*M. pneumoniae* (23S macrolide), and **AMRFinderPlus-derived** catalogues that
+report acquired resistance genes *and* the point mutations conferring
+resistance in one pass — what ResFinder and PointFinder do as separate tools
+(1,207 protein + 76 DNA mutations verified across 24 organisms). It reports resistance (WHO 5-tier grades, plus **uncatalogued**
 variants a fixed-panel tool cannot surface), lineage, and structural
 loss-of-function — from assemblies or raw reads (`dragon index --input-mode clinical`). `scripts/thundera_report.py` renders a clean clinician HTML report;
-`desktop/thundera_app.py` is a zero-dependency local app (pick genome +
-catalogue → report, data stays local).
+`desktop/thundera_web.py` is a zero-dependency local web app in four languages
+(en, pt-br, es, fr) — pick a genome or reads, pick a catalogue, get a clean
+report; loopback only, so data stays on the machine.
 
 **Validated** against CRyPTIC (10,584 *M. tuberculosis*, on par with TB-Profiler),
 the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for

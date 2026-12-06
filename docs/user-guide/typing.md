@@ -45,6 +45,7 @@ catalogue, not code. Shipped catalogues live in `catalogues/`:
 | `sars_cov_2.toml` | nsp5/3CLpro (nirmatrelvir) + Spike VOC markers |
 | `mycoplasma_genitalium.toml` | 23S rRNA (azithromycin) + parC/gyrA QRDR (moxifloxacin) |
 | `mycoplasma_pneumoniae.toml` | 23S rRNA (macrolides) |
+| `amrfinder/amrfinder_escherichia.toml` | AMRFinderPlus-derived: 1,171 acquired genes + 274 point mutations |
 
 A catalogue declares:
 
@@ -68,10 +69,44 @@ alt = "T"
 parent = "4.3"
 ```
 
-Rules can also be non-coding (`hgvs_c`, e.g. promoter `c.-15C>T`) or structural
-(`event = "gene_deletion" | "large_deletion" | "any_indel" | "frameshift" |
-"nonsense"` — loss-of-function, detected from the alignment without read
-mapping).
+Rules can also be non-coding (`hgvs_c`, e.g. promoter `c.-15C>T`) or structural:
+
+| `event` | Fires when | Typical use |
+|---|---|---|
+| `gene_presence` | the gene aligned above threshold | acquired genes — `blaCTX-M`, `mecA`, `vanA` |
+| `gene_deletion` | the gene did not align at all | loss of `katG` → isoniazid resistance |
+| `large_deletion` | a `Del` run ≥ `min_del_len` | partial gene loss |
+| `any_indel` | any indel inside the marker | WHO `gene@*_indel` rules (`pncA`) |
+| `frameshift` | a genuine frame break | WHO `gene@*_fs` rules |
+| `nonsense` | a premature stop | WHO `gene@*!` rules |
+
+Loss-of-function is detected from the alignment, with no read mapping. Note the
+asymmetry between the first two: **presence is evidence in every input mode**
+(a gene that aligned is carried, however the sample was sequenced), while
+**absence is only interpretable on whole-genome input** — see Input modes below.
+
+## AMRFinderPlus / ResFinder-style catalogues
+
+AMRFinderPlus and ResFinder/PointFinder split resistance detection in two: a
+large presence/absence set of acquired genes, and a smaller set of point
+mutations in chromosomal targets. They are normally run as separate tools and
+the reports joined by hand. Dragon reports both from one alignment pass:
+
+```bash
+python3 scripts/import_amrfinder_catalogue.py --db <amrfinder_db> --out catalogues/amrfinder/
+dragon type -i idx -c catalogues/amrfinder/amrfinder_escherichia.toml -o result
+```
+
+The importer verifies every rule against its reference — protein mutations
+against the translated CDS, nucleotide mutations against the target sequence —
+and rejects any whose reference residue disagrees. On the current database that
+is 1,207 protein and 76 DNA mutations verified across 24 organisms, with 19
+rejected.
+
+Two limits to state wherever these results are reported: AMRFinderPlus also
+screens with HMMs for distant homologs of a gene family, which nucleotide
+alignment does not replicate; and a `gene_presence` call means the reference
+allele aligned above threshold, not that the gene is intact or expressed.
 
 Catalogues are generated and verified programmatically (`scripts/
 import_who_catalogue.py`, `import_genotyphi.py`, `import_tb_barcode.py`): every
@@ -124,6 +159,20 @@ index and read back automatically by `dragon type`, so it cannot be forgotten.
 sequencing-error k-mers) defaults from the mode and can be overridden. Filtering
 harder is not always better: on a low-biomass specimen the target organism's own
 k-mers are rare too.
+
+## A clean report, in four languages
+
+```bash
+python3 desktop/thundera_web.py      # then open http://127.0.0.1:8750/
+```
+
+A local web interface in English, Portuguese (Brazil), Spanish and French,
+standard library only — no package manager needed, which matters on a machine
+that holds patient sequence. It binds to loopback, so nothing is served to the
+network. The report separates predicted resistance, graded determinants,
+**markers that could not be assessed**, and uncatalogued variants for review.
+That third section is deliberate: "we could not look" and "we looked and it is
+absent" are clinically different, and a report that conflates them is dangerous.
 
 ## Validation
 
