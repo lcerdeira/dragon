@@ -64,8 +64,24 @@ genes we query are genuinely beyond the current marker set.
    suppression, and the first codons are then translated across the shift.
 
    These calls are graded `Uncatalogued`, so they create no false resistance —
-   the cost is report noise, not a wrong answer. Worth fixing for a clean
-   clinician report; not urgent.
+   the cost is report noise, not a wrong answer.
+
+   **A fix was attempted and reverted.** The idea was to find where the
+   alignment settles after a leading gap and discard calls before that point.
+   It cannot be done safely from the aligned strings alone: extraction padding
+   and a leading biological indel are *structurally identical* — both are a
+   reference-side gap at column 0 — so the only available signal is run length.
+   That is not a sound discriminator. A window clipped at a contig edge can pad
+   by fewer than `MAX_FRAMESHIFT_RUN` bases, and the existing regression test
+   `padded_global_alignment_still_calls_substitutions` (5 bp of padding)
+   immediately showed the consequence: the attempted rule suppressed a real
+   `S3F` call. That test exists precisely because this logic has regressed
+   before, and it caught the fourth attempt.
+
+   The trade is therefore bad as stated: the artefact costs report noise, the
+   fix can cost a true call. Doing it properly means passing the window's
+   actual pad size down from the aligner into the typing layer so padding is
+   *known* rather than inferred — a deliberate design change, not a patch.
 
 ## What this does NOT say
 
