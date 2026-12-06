@@ -98,14 +98,71 @@ def overview_svg(query_len, hits, width=700, lang_labels=None):
     return "".join(parts) + f'<div style="margin-top:8px">{leg}</div>'
 
 
+def annotate_hits(hits, features):
+    """Name each hit from the collection's own annotation.
+
+    `features` is the JSONL built by scripts/build_annotation_index.py, grouped
+    by genome and sorted by start. A hit at contig:start-stop is resolved by
+    bisection into the overlapping feature — no realignment, because the
+    collection was indexed from annotated assemblies and already knows what
+    lives where.
+
+    A hit may overlap several features (a CDS inside an operon, a gene and its
+    CDS record). The one with the greatest overlap wins, which is what a reader
+    means by "what did I hit".
+    """
+    import bisect
+    for h in hits:
+        rows = features.get(h["target"])
+        if not rows:
+            continue
+        lo, hi = min(h["sstart"], h["send"]), max(h["sstart"], h["send"])
+        starts = [r["start"] for r in rows]
+        i = bisect.bisect_right(starts, hi)
+        best, best_ov = None, 0
+        # Walk back over features that could still overlap. Features are short
+        # relative to a genome, so this stays a handful of steps.
+        for r in reversed(rows[:i]):
+            if r["end"] < lo - 50_000:
+                break
+            ov = min(hi, r["end"]) - max(lo, r["start"])
+            if ov > best_ov:
+                best, best_ov = r, ov
+        if best:
+            h["feature"] = best
+            h["feature_overlap"] = best_ov
+    return hits
+
+
+def load_features(path):
+    """Load a features JSONL into {genome: [rows sorted by start]}."""
+    import json
+    from collections import defaultdict
+    out = defaultdict(list)
+    try:
+        with open(path) as fh:
+            for line in fh:
+                r = json.loads(line)
+                out[r["genome"]].append(r)
+    except OSError:
+        return {}
+    for v in out.values():
+        v.sort(key=lambda r: r["start"])
+    return dict(out)
+
+
 def hits_table(hits, t, lang, meta=None):
     """Ranked hit table. `meta` maps genome -> dict of collection-level facts
     (species, AMR carriage) that are LOOKED UP, never realigned."""
-    head = "".join(
-        f"<th>{html.escape(t(lang, k))}</th>"
-        for k in ("hit_genome", "hit_species", "hit_identity", "hit_cover",
-                  "hit_bits", "hit_evalue", "hit_span")
-    )
+    # Only show the product column when the collection actually carries
+    # annotation; an always-present empty column would imply we failed to find
+    # something rather than that we never had it.
+    annotated = any(h.get("feature") for h in hits)
+    cols = ["hit_genome", "hit_species"]
+    if annotated:
+        cols.append("hit_product")
+    cols += ["hit_identity", "hit_cover", "hit_bits", "hit_evalue", "hit_span"]
+    head = "".join(f"<th>{html.escape(t(lang, k))}</th>" for k in cols)
     rows = []
     for h in hits:
         colour, _ = band(h["bits"])
@@ -114,10 +171,24 @@ def hits_table(hits, t, lang, meta=None):
         amr = m.get("amr") or ""
         amr_html = (f'<div style="font-size:12px;color:var(--muted);margin-top:2px">'
                     f'{html.escape(amr)}</div>') if amr else ""
+        prod_html = ""
+        if annotated:
+            feat = h.get("feature")
+            if feat:
+                gene = feat.get("gene") or feat.get("locus") or ""
+                prod = feat.get("product") or ""
+                prod_html = (
+                    f"<td><b>{html.escape(gene)}</b>"
+                    f'<div style="font-size:12px;color:var(--muted)">'
+                    f"{html.escape(prod)}</div></td>"
+                )
+            else:
+                prod_html = f'<td><span class="pill p-n">{html.escape(t(lang, "hit_intergenic"))}</span></td>'
         rows.append(
             "<tr>"
             f'<td><code>{html.escape(h["target"])}</code>{amr_html}</td>'
             f"<td><i>{html.escape(sp)}</i></td>"
+            f"{prod_html}"
             f'<td>{h["pident"]:.1f}%</td>'
             f'<td>{h["qcov"]:.0f}%</td>'
             f'<td><b style="color:{colour}">{h["bits"]:.0f}</b></td>'

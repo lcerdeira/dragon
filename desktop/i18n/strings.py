@@ -31,6 +31,9 @@ DEFAULT = "en"
 
 STRINGS = {
     "en": {
+        "hit_product": "Gene / product",
+        "hit_intergenic": "intergenic",
+        "search_annot_note": "Gene and product come from the collection's own annotation, resolved from the hit coordinates — not from a second alignment.",
         "path_disabled": "Typing by file path is disabled on a networked server, because it would let any visitor read files on the host. Use the local app for that.",
         "nav_type": "Type a genome",
         "nav_search": "Search sequences",
@@ -101,6 +104,9 @@ STRINGS = {
         "language": "Language",
     },
     "pt-br": {
+        "hit_product": "Gene / produto",
+        "hit_intergenic": "intergênico",
+        "search_annot_note": "Gene e produto vêm da anotação da própria coleção, resolvidos pelas coordenadas do achado — não de um segundo alinhamento.",
         "path_disabled": "Tipagem por caminho de arquivo está desativada num servidor em rede, porque permitiria a qualquer visitante ler arquivos do host. Use o app local para isso.",
         "nav_type": "Tipar um genoma",
         "nav_search": "Buscar sequências",
@@ -172,6 +178,9 @@ STRINGS = {
         "language": "Idioma",
     },
     "es": {
+        "hit_product": "Gen / producto",
+        "hit_intergenic": "intergénico",
+        "search_annot_note": "El gen y el producto provienen de la anotación de la propia colección, resueltos por las coordenadas del resultado — no de un segundo alineamiento.",
         "path_disabled": "La tipificación por ruta de archivo está desactivada en un servidor en red, porque permitiría a cualquier visitante leer archivos del host. Use la aplicación local para eso.",
         "nav_type": "Tipificar un genoma",
         "nav_search": "Buscar secuencias",
@@ -244,6 +253,9 @@ STRINGS = {
         "language": "Idioma",
     },
     "fr": {
+        "hit_product": "Gène / produit",
+        "hit_intergenic": "intergénique",
+        "search_annot_note": "Le gène et le produit proviennent de l'annotation de la collection elle-même, résolus à partir des coordonnées du résultat — pas d'un second alignement.",
         "path_disabled": "Le typage par chemin de fichier est désactivé sur un serveur en réseau, car il permettrait à tout visiteur de lire des fichiers de l'hôte. Utilisez l'application locale pour cela.",
         "nav_type": "Typer un génome",
         "nav_search": "Rechercher des séquences",

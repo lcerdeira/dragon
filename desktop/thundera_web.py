@@ -44,7 +44,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "i18n"))
 sys.path.insert(0, str(Path(__file__).parent))
 from strings import LANGUAGES, DEFAULT, t  # noqa: E402
-from search_view import hits_table, overview_svg, parse_blast7  # noqa: E402
+from search_view import (annotate_hits, hits_table, load_features,  # noqa: E402
+                         overview_svg, parse_blast7)
 
 ROOT = Path(__file__).resolve().parent.parent
 ARGS = None
@@ -401,12 +402,34 @@ def run_search(seq_text, index_dir):
     return name, seq, hits
 
 
-def render_search(lang, name, seq, hits, index_name):
+_FEATURE_CACHE = {}
+
+
+def features_for(index_dir):
+    """Annotation that sits beside an index, if the collection has it.
+
+    Convention: `<index>/features.jsonl`, built by
+    scripts/build_annotation_index.py from the assemblies' GFF. Absent for a
+    collection indexed from unannotated sequence, which is why the product
+    column only appears when there is something to put in it.
+    """
+    if index_dir in _FEATURE_CACHE:
+        return _FEATURE_CACHE[index_dir]
+    path = Path(index_dir) / "features.jsonl"
+    feats = load_features(str(path)) if path.exists() else {}
+    _FEATURE_CACHE[index_dir] = feats
+    return feats
+
+
+def render_search(lang, name, seq, hits, index_name, index_dir=None):
     if not hits:
         return (f'<div class="card"><div class="step">'
                 f'{html.escape(t(lang,"search_results"))}</div>'
                 f'<span class="pill p-n">{html.escape(t(lang,"search_none"))}</span></div>')
     meta = genome_meta([h["target"] for h in hits[:25]])
+    feats = features_for(index_dir) if index_dir else {}
+    if feats:
+        annotate_hits(hits, feats)
     parts = [f'<div class="card"><div class="step">'
              f'{html.escape(t(lang,"search_results"))} — {len(hits)}</div>',
              f'<p class="hint"><code>{html.escape(name)}</code> · {len(seq)} bp · '
@@ -415,6 +438,8 @@ def render_search(lang, name, seq, hits, index_name):
              overview_svg(len(seq), hits),
              f"<h2>{html.escape(t(lang,'search_results'))}</h2>",
              hits_table(hits[:50], t, lang, meta)]
+    if feats:
+        parts.append(f'<p class="hint">{html.escape(t(lang,"search_annot_note"))}</p>')
     if meta:
         parts.append(f'<p class="hint">{html.escape(t(lang,"search_meta_note"))}</p>')
     parts.append("</div>")
@@ -513,7 +538,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 name, cleaned, hits = run_search(seq, idx)
                 body = nav(lang, "/search") + render_search(
-                    lang, name, cleaned, hits, os.path.basename(idx))
+                    lang, name, cleaned, hits, os.path.basename(idx), idx)
                 self._send(page(lang, body))
             except RuntimeError as e:
                 key = {"EMPTY": "search_seq_required",
