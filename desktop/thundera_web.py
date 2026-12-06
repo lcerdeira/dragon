@@ -186,12 +186,21 @@ def form(lang, error=None):
 </form>"""
 
 
+# Every grade label the engine can emit (see `Grade::label` in
+# src/typing/catalogue.rs) mapped to its translation key and pill style.
+# `desktop/test_i18n.py` reads that Rust source and fails if any label is
+# missing here — a grade with no mapping falls through to the raw English
+# string, which is how "Uncatalogued" shipped untranslated in all four
+# languages without anyone noticing.
 GRADE_KEY = {
     "Assoc w/ R": ("grade_assoc_r", "p-r"),
     "Assoc w/ R - interim": ("grade_assoc_r_interim", "p-r"),
     "Uncertain significance": ("grade_uncertain", "p-u"),
     "Not assoc w/ R": ("grade_not_assoc_r", "p-n"),
-    "Not assoc w/ R - interim": ("grade_not_assoc_r", "p-n"),
+    "Not assoc w/ R - interim": ("grade_not_assoc_r_interim", "p-n"),
+    # Assigned at run time to a change no rule covers. Neutral styling: it is
+    # not a finding of resistance, and equally not a finding of susceptibility.
+    "Uncatalogued": ("grade_uncatalogued", "p-n"),
 }
 
 

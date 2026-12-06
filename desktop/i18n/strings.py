@@ -14,6 +14,10 @@ Translation notes for whoever revises these:
     answering "no".
   * Terms kept in English on purpose because the field uses them that way:
     gene names, drug names in the determinant table, "assembly", "reads".
+  * "Uncatalogued" is a grade the ENGINE assigns at run time to a change no
+    catalogue rule covers — it is not a verdict. It must not be translated as
+    anything implying "not resistant"; the variant simply has no rule yet, and
+    it is shown precisely so a human can look at it.
 """
 
 LANGUAGES = {
@@ -61,6 +65,8 @@ STRINGS = {
         "grade_assoc_r_interim": "Associated with resistance (interim)",
         "grade_uncertain": "Uncertain significance",
         "grade_not_assoc_r": "Not associated with resistance",
+        "grade_not_assoc_r_interim": "Not associated with resistance (interim)",
+        "grade_uncatalogued": "Uncatalogued",
         "gene": "Gene",
         "change": "Change",
         "drugs": "Drugs",
@@ -110,6 +116,8 @@ STRINGS = {
         "grade_assoc_r_interim": "Associada a resistência (interino)",
         "grade_uncertain": "Significado incerto",
         "grade_not_assoc_r": "Não associada a resistência",
+        "grade_not_assoc_r_interim": "Não associada a resistência (interino)",
+        "grade_uncatalogued": "Não catalogada",
         "gene": "Gene",
         "change": "Alteração",
         "drugs": "Fármacos",
@@ -160,6 +168,8 @@ STRINGS = {
         "grade_assoc_r_interim": "Asociada a resistencia (provisional)",
         "grade_uncertain": "Significado incierto",
         "grade_not_assoc_r": "No asociada a resistencia",
+        "grade_not_assoc_r_interim": "No asociada a resistencia (provisional)",
+        "grade_uncatalogued": "No catalogada",
         "gene": "Gen",
         "change": "Cambio",
         "drugs": "Fármacos",
@@ -210,6 +220,8 @@ STRINGS = {
         "grade_assoc_r_interim": "Associé à la résistance (provisoire)",
         "grade_uncertain": "Signification incertaine",
         "grade_not_assoc_r": "Non associé à la résistance",
+        "grade_not_assoc_r_interim": "Non associé à la résistance (provisoire)",
+        "grade_uncatalogued": "Non catalogué",
         "gene": "Gène",
         "change": "Changement",
         "drugs": "Antibiotiques",
