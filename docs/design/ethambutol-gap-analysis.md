@@ -1,5 +1,17 @@
 # Why Dragon's ethambutol sensitivity trails TB-Profiler
 
+> **Update, 6 Dec 2026.** This analysis was run on the PRE-fix typing output.
+> Re-running the full CRyPTIC set with the released code — after the
+> frameshift-suppression correction — moved ethambutol from **80.6% to 86.1%
+> sensitivity** and very major errors from **19.4% to 13.9%**, narrowing the
+> gap with TB-Profiler from 23.6 to 9.7 points. The breakdown below (how much
+> of the gap is grading versus detection) has not been recomputed against the
+> new output, so treat the proportions as indicative rather than current. The
+> conclusion that most of the gap is catalogue grading rather than detection
+> failure is, if anything, strengthened: the fix recovered calls Dragon was
+> already making and wrongly discarding.
+
+
 TB-Profiler reported 95.8% ethambutol sensitivity against Dragon's 72.2% on the
 same 973 assemblies, and the full CRyPTIC run puts Dragon at **80.6% sensitivity
 / 95.5% specificity** with a **19.4% very-major-error rate** (n=5,710). That is
