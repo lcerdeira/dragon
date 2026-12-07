@@ -45,6 +45,16 @@ enum Commands {
         /// Each batch is built separately and merged as an overlay for unified querying.
         #[arg(long)]
         auto: bool,
+
+        /// Fast build: skip path-index compression (leave it as raw v2 instead of
+        /// re-encoding to the compressed v4/v5 format). The v2→v4 re-encode is the
+        /// dominant finalisation cost on large shards — skipping it speeds the build
+        /// up substantially. Trade-off: the index is larger on disk and the path
+        /// index is loaded into RAM at query time rather than mmap'd lazily, so this
+        /// suits transient or export-only builds, or query hosts with ample RAM.
+        /// Run `dragon compact` (or rebuild without this flag) to compress later.
+        #[arg(long)]
+        fast_build: bool,
     },
 
     /// Search query sequences against a Dragon index
@@ -450,10 +460,24 @@ fn main() -> Result<()> {
             low_memory,
             max_ram,
             auto,
+            fast_build,
         } => {
             log::info!("Dragon index construction");
             log::info!("Input: {:?}", input);
             log::info!("Output: {:?}", output);
+
+            // `--fast-build` skips the path-index v2→v4/v5 compression during
+            // finalisation (the dominant cost on large shards). The build pipeline
+            // already honours the DRAGON_PATHS_V2 env var in compress_path_index;
+            // the flag simply surfaces that as a documented CLI option, including
+            // for the per-batch builds spawned by --auto.
+            if fast_build {
+                log::info!(
+                    "Fast build: leaving path index uncompressed (v2); larger on disk, \
+                     higher query RAM. Run 'dragon compact' to compress later."
+                );
+                std::env::set_var("DRAGON_PATHS_V2", "1");
+            }
 
             let max_ram_bytes = if low_memory || auto {
                 log::info!(
