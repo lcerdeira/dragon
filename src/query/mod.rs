@@ -421,6 +421,15 @@ pub fn search(
         // multi-k fallback if initial containment finds no candidates.
         let primary_k = adaptive_kmer::adaptive_k(query.seq.len(), metadata.kmer_size);
 
+        // The batch KmerCache is built at ONE k (`metadata.kmer_size`), but
+        // `adaptive_k` picks k per query from its length: a short query gets a
+        // smaller k. Handing such a query the cache makes it look up k-mers the
+        // cache never stored, so it finds no seeds and returns ZERO hits — with
+        // no error. That silently erased short queries from every batch search
+        // (a 120 bp marker matched 974 genomes alone and 0 in batch mode).
+        // Only use the cache when its k is the k we are searching at.
+        let cache_for_k = if primary_k == metadata.kmer_size { cache } else { None };
+
         let containment_hits = {
             // First attempt at primary (adaptive) k.
             let hits = containment::containment_rank(
@@ -429,7 +438,7 @@ pub fn search(
                 &color_index,
                 primary_k,
                 config.max_seed_freq,
-                cache,
+                cache_for_k,
                 config.cross_species,
             );
 
