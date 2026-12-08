@@ -8,7 +8,9 @@
 //! Output PAF rows include:
 //!   * `cg:Z:` — CIGAR with `=` (match) and `X` (mismatch) operations.
 //!   * `NM:i:` — edit distance (mismatches + indel bases).
-//!   * `AS:i:` — total matched bases (length-normalised score).
+//!   * `AS:i:` — alignment score, matched bases minus edit columns (hits are
+//!     ranked on it); for a containment-only row, the k-mer estimate of the
+//!     matched bases.
 //!   * `de:f:` — gap-compressed divergence (1 - identity).
 
 // The `rust_wfa` crate exposes its library under the `lib::` namespace
@@ -451,7 +453,301 @@ fn wfa_prepare(
 fn wfa_run(prep: &AlignPrep) -> Option<Alignment> {
     let q_str = std::str::from_utf8(&prep.query_oriented).ok()?;
     let t_str = std::str::from_utf8(&prep.t).ok()?;
-    wavefront_align(q_str, t_str, &default_penalties()).ok()
+    let pen = default_penalties();
+    let mut alignment = wavefront_align(q_str, t_str, &pen).ok()?;
+    if pad_gap_fix_enabled() {
+        let mut q = std::mem::take(&mut alignment.query_aligned).into_bytes();
+        let mut t = std::mem::take(&mut alignment.text_aligned).into_bytes();
+        realign_ends_free(&mut q, &mut t, &pen);
+        alignment.query_aligned = String::from_utf8(q).ok()?;
+        alignment.text_aligned = String::from_utf8(t).ok()?;
+    }
+    Some(alignment)
+}
+
+/// Runtime switch for the reference-padding clean-up (on by default):
+/// `DRAGON_PAD_GAP_FIX=0` restores the previous reporting, in which the
+/// `ALIGN_PAD` flanks are counted as deletions. For A/B measurement only.
+fn pad_gap_fix_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("DRAGON_PAD_GAP_FIX").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// How much of the query, at each end, is re-aligned with the reference end
+/// free. The flank is `ALIGN_PAD` long, so a gap that absorbs it sits within
+/// a few tens of bases of the end.
+const END_REALIGN_QUERY: usize = 64;
+/// The re-aligned stretch starts right after this many exact-match columns,
+/// so that fixing its first column to the global alignment costs nothing.
+const END_ANCHOR_RUN: usize = 8;
+
+/// Make both ends of a GLOBAL alignment behave as if the reference ends were
+/// free.
+///
+/// The reference window is the estimated locus plus `ALIGN_PAD` on each side
+/// and WFA aligns globally, so each flank must be paid for as a gap in the
+/// query. That gap belongs at the very end, where it is trimmed from the
+/// report. But a global aligner is indifferent to where it goes, and puts it
+/// *inside* the alignment whenever the bases beyond it can be matched to the
+/// far end of the flank instead:
+///
+/// ```text
+/// query  ...ACGTAC--------------------GT        ...ACGTACGT--------------------
+/// ref    ...ACGTACGTTGCA............AAGT   =>   ...ACGTACGTTGCA............AAGT
+/// ```
+///
+/// For an exact match that is a tie (one time in four for one base). For a
+/// divergent read it is a strict improvement of the global score: a mismatch
+/// in the last few bases is "repaired" by borrowing a matching base from the
+/// flank. Either way the report gains a ~20 bp deletion — an exact 1 kb match
+/// came out as 98.04% (29% of exact hits on 127,016 S. aureus genomes), and
+/// 150 bp reads at 5% divergence as ~84% (one read in six).
+///
+/// Under ends-free scoring the terminal gap costs nothing, so an internal gap
+/// has to pay for itself with the matches it buys. This function applies that
+/// scoring to the last (and first) `END_REALIGN_QUERY` query bases with a
+/// small affine-gap DP, using the same penalties as WFA, and leaves the rest
+/// of the alignment exactly as WFA produced it. It only runs when the end
+/// region holds a gap in the query, i.e. when there may be something to fix;
+/// a real deletion there survives whenever it pays for itself (a 2 bp
+/// deletion needs about four matching bases after it, a 20 bp one sixteen).
+///
+/// `q` is the gapped query, `t` the gapped reference, column for column.
+fn realign_ends_free(q: &mut Vec<u8>, t: &mut Vec<u8>, pen: &Penalties) {
+    if q.is_empty() || q.len() != t.len() {
+        return;
+    }
+    realign_trailing_end_free(q, t, pen);
+    // The leading end is the trailing end of the reversed alignment.
+    q.reverse();
+    t.reverse();
+    realign_trailing_end_free(q, t, pen);
+    q.reverse();
+    t.reverse();
+}
+
+fn realign_trailing_end_free(q: &mut Vec<u8>, t: &mut Vec<u8>, pen: &Penalties) {
+    let n = q.len();
+    let pad_col = |i: usize| q[i] == b'-' && t[i] != b'-';
+    let lead = (0..n).take_while(|&i| pad_col(i)).count();
+    let trail = (0..n).rev().take_while(|&i| pad_col(i)).count();
+    if lead + trail >= n {
+        return;
+    }
+    let body_end = n - trail;
+
+    // The end region: the last END_REALIGN_QUERY query bases before the
+    // terminal gap. Nothing to do unless it holds a gap in the query.
+    let mut c = body_end;
+    let mut q_bases = 0usize;
+    let mut gap_cols = 0usize;
+    while c > lead && q_bases < END_REALIGN_QUERY {
+        c -= 1;
+        if q[c] == b'-' {
+            gap_cols += 1;
+        } else {
+            q_bases += 1;
+        }
+    }
+    if gap_cols == 0 {
+        return;
+    }
+
+    // Move the cut left until it follows a run of exact matches, so the DP
+    // starts from a column that is certainly right. If the alignment start is
+    // reached first, that start is not trustworthy either (the leading flank
+    // may have been absorbed too): re-align the whole query with both
+    // reference ends free. Only short queries get that far.
+    let is_match = |i: usize| q[i] != b'-' && q[i].eq_ignore_ascii_case(&t[i]);
+    let mut anchored = false;
+    while c > lead {
+        if c - lead >= END_ANCHOR_RUN && (c - END_ANCHOR_RUN..c).all(|i| is_match(i)) {
+            anchored = true;
+            break;
+        }
+        c -= 1;
+        if q[c] != b'-' {
+            q_bases += 1;
+        }
+        if q_bases > 4 * END_REALIGN_QUERY {
+            return; // no anchor in reach: leave WFA's alignment alone
+        }
+    }
+    if !anchored {
+        c = 0;
+    }
+
+    let qs: Vec<u8> = q[c..n].iter().copied().filter(|&b| b != b'-').collect();
+    let ts: Vec<u8> = t[c..n].iter().copied().filter(|&b| b != b'-').collect();
+    let Some((qa, ta)) = align_reference_end_free(&qs, &ts, pen, !anchored) else {
+        return;
+    };
+    q.truncate(c);
+    t.truncate(c);
+    q.extend_from_slice(&qa);
+    t.extend_from_slice(&ta);
+}
+
+/// Affine-gap alignment of all of `qs` against part of `ts`. The end of `ts`
+/// is always free; its start is fixed to the start of `qs` unless
+/// `free_start`, in which case it is free too (semi-global). Returns the two
+/// gapped strings, the unaligned ends of `ts` included as terminal gaps in the
+/// query (which `AlignmentStats::from_wfa` drops from the report).
+///
+/// Costs follow WFA's gap-affine model: a mismatch costs `mismatch_pen`, a gap
+/// of length L costs `open_pen + L * extd_pen`, a match costs nothing.
+fn align_reference_end_free(
+    qs: &[u8],
+    ts: &[u8],
+    pen: &Penalties,
+    free_start: bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (m, r) = (qs.len(), ts.len());
+    if m == 0 {
+        return None;
+    }
+    const INF: i64 = i64::MAX / 4;
+    // Costs are scaled so that one unit is left over to count gap columns:
+    // among alignments of equal WFA cost the one with the fewest gap columns
+    // wins (six mismatches rather than a nine-base insertion that costs the
+    // same), everywhere in the matrix and at the free end.
+    const SCALE: i64 = 1 << 16;
+    let x = pen.mismatch_pen as i64 * SCALE;
+    let o = pen.open_pen as i64 * SCALE;
+    let e = pen.extd_pen as i64 * SCALE + 1;
+    let w = r + 1;
+    let at = |i: usize, j: usize| i * w + j;
+    // mm: last column pairs two bases; ins: query base against a gap in the
+    // reference; del: reference base against a gap in the query.
+    let mut mm = vec![INF; (m + 1) * w];
+    let mut ins = vec![INF; (m + 1) * w];
+    let mut del = vec![INF; (m + 1) * w];
+    mm[at(0, 0)] = 0;
+    for j in 1..=r {
+        if free_start {
+            mm[at(0, j)] = 0; // skipping reference bases before the query is free
+        } else {
+            del[at(0, j)] = o + e * j as i64;
+        }
+    }
+    for i in 1..=m {
+        ins[at(i, 0)] = o + e * i as i64;
+        for j in 1..=r {
+            let sub = if qs[i - 1].eq_ignore_ascii_case(&ts[j - 1]) { 0 } else { x };
+            let d = at(i - 1, j - 1);
+            mm[at(i, j)] = mm[d].min(ins[d]).min(del[d]) + sub;
+            // With a free start, a query base may not hang over reference
+            // that is still available before it: the query is aligned end
+            // to end, only the reference ends are free.
+            let u = at(i - 1, j);
+            if !(free_start && i == 1) {
+                ins[at(i, j)] = (mm[u] + o + e).min(ins[u] + e).min(del[u] + o + e);
+            }
+            let l = at(i, j - 1);
+            del[at(i, j)] = (mm[l] + o + e).min(del[l] + e).min(ins[l] + o + e);
+        }
+    }
+
+    // Free end in the reference: the best cell of the last row. The query
+    // itself is aligned end to end, so it may only finish in an insertion
+    // (query overhang) where the reference is exhausted; and a trailing
+    // deletion can never be optimal. Remaining ties go to the shortest
+    // reference prefix.
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Mm,
+        Ins,
+        Del,
+    }
+    let (mut best, mut j, mut st) = (INF, 0usize, St::Mm);
+    for jj in 0..=r {
+        if mm[at(m, jj)] < best {
+            (best, j, st) = (mm[at(m, jj)], jj, St::Mm);
+        }
+    }
+    if ins[at(m, r)] < best {
+        (best, j, st) = (ins[at(m, r)], r, St::Ins);
+    }
+    if best >= INF {
+        return None;
+    }
+
+    let mut qa: Vec<u8> = Vec::with_capacity(m + r);
+    let mut ta: Vec<u8> = Vec::with_capacity(m + r);
+    // Unaligned remainder of the reference: the terminal gap.
+    for &b in ts[j..].iter().rev() {
+        qa.push(b'-');
+        ta.push(b);
+    }
+    let mut i = m;
+    while i > 0 || (j > 0 && !free_start) {
+        match st {
+            St::Mm => {
+                let sub = if qs[i - 1].eq_ignore_ascii_case(&ts[j - 1]) { 0 } else { x };
+                let here = mm[at(i, j)] - sub;
+                qa.push(qs[i - 1]);
+                ta.push(ts[j - 1]);
+                i -= 1;
+                j -= 1;
+                let d = at(i, j);
+                st = if mm[d] == here {
+                    St::Mm
+                } else if del[d] == here {
+                    St::Del
+                } else {
+                    St::Ins
+                };
+            }
+            St::Ins => {
+                let here = ins[at(i, j)];
+                qa.push(qs[i - 1]);
+                ta.push(b'-');
+                i -= 1;
+                let u = at(i, j);
+                st = if mm[u] + o + e == here {
+                    St::Mm
+                } else if ins[u] + e == here {
+                    St::Ins
+                } else {
+                    St::Del
+                };
+            }
+            St::Del => {
+                let here = del[at(i, j)];
+                qa.push(b'-');
+                ta.push(ts[j - 1]);
+                j -= 1;
+                let l = at(i, j);
+                st = if mm[l] + o + e == here {
+                    St::Mm
+                } else if del[l] + e == here {
+                    St::Del
+                } else {
+                    St::Ins
+                };
+            }
+        }
+        // On the first row / column only one move exists (the origin itself
+        // ends the walk), so the walk cannot leave the matrix.
+        if i == 0 {
+            st = St::Del;
+        } else if j == 0 {
+            st = St::Ins;
+        }
+    }
+    // Free start: the reference bases before the query are the leading gap.
+    for &b in ts[..j].iter().rev() {
+        qa.push(b'-');
+        ta.push(b);
+    }
+    qa.reverse();
+    ta.reverse();
+    Some((qa, ta))
 }
 
 /// Project a shared WFA alignment onto a specific genome, producing its PAF
@@ -515,6 +811,7 @@ fn wfa_project(
     };
 
     let mut tags = containment_tags(hit, query.len());
+    score_by_alignment(&mut tags, num_matches, stats.edits);
     tags.push(format!("NM:i:{}", stats.edits));
     tags.push(format!("de:f:{:.4}", 1.0 - identity));
     tags.push(format!("cg:Z:{}", stats.cigar));
@@ -610,6 +907,7 @@ fn align_with_seeds(
                 };
 
                 let mut tags = containment_tags(hit, query.len());
+                score_by_alignment(&mut tags, ga.num_matches, ga.edit_distance);
                 tags.push(format!("NM:i:{}", ga.edit_distance));
                 tags.push(format!("de:f:{:.4}", 1.0 - identity));
                 tags.push(format!("cg:Z:{}", ga.cigar));
@@ -838,14 +1136,39 @@ impl AlignmentStats {
         // We separately handle leading/trailing single-sided gaps as soft
         // clips at the alignment endpoints.
 
-        // Find first/last index where at least one side is a non-gap base —
-        // this is the body of the alignment. Any single-sided gap region at
-        // the ends is treated as part of the alignment (insertion/deletion).
+        // Terminal runs of gaps in the QUERY are the `ALIGN_PAD` reference
+        // flanks that a global alignment has to pay for. They are not part of
+        // the alignment: counting them made an exact match report 40 extra
+        // columns, 40 edits and a subject end 40 bp too far. They are skipped
+        // here, so CIGAR, alignment length, edit distance and the reference
+        // span all describe the aligned region only. (Terminal gaps in the
+        // reference — query overhanging the window — are still reported.)
         let n = q.len();
         let mut s = Self::default();
         if n == 0 {
             return s;
         }
+        let (lead, trail) = if pad_gap_fix_enabled() {
+            let lead = q
+                .iter()
+                .zip(t.iter())
+                .take_while(|&(&qb, &tb)| qb == b'-' && tb != b'-')
+                .count();
+            let trail = q
+                .iter()
+                .zip(t.iter())
+                .rev()
+                .take_while(|&(&qb, &tb)| qb == b'-' && tb != b'-')
+                .count();
+            (lead, trail)
+        } else {
+            (0, 0)
+        };
+        if lead + trail >= n {
+            return s;
+        }
+        let (q, t) = (&q[lead..n - trail], &t[lead..n - trail]);
+        let n = q.len();
 
         let mut cigar = String::with_capacity(n / 4);
         let mut run_op: Option<u8> = None;
@@ -938,6 +1261,28 @@ fn estimate_mapq(hit: &ContainmentHit, all_candidates: &[ContainmentHit]) -> u8 
     let containment_component = (hit.containment * 30.0) as u8;
     let gap_component = (gap * 30.0) as u8;
     containment_component.saturating_add(gap_component).min(60)
+}
+
+/// Replace the `AS:i:` tag of an aligned hit by the score of its alignment:
+/// matched bases minus edit columns (mismatches and gap bases).
+///
+/// Hits are sorted, de-duplicated per genome and cut to `max_target_seqs` on
+/// this tag, within a shard and again when shards are merged, so it decides
+/// which hits are reported. The k-mer estimate that selected the candidate
+/// (it stays in `ct:f:`) cannot do that job: several genomes tie at
+/// containment 1.0 and the cut then falls by name, so of the 80 alignments
+/// computed for a read (10 per shard) the 10 kept were not the 10 best.
+///
+/// Matched bases alone are not enough either. A genome carrying a 4 bp
+/// insertion inside the query still matches every query base, so it ties with
+/// the exact copies; subtracting the edit columns puts the exact copies first.
+fn score_by_alignment(tags: &mut [String], num_matches: usize, edits: usize) {
+    if !crate::query::containment::position_credit_enabled() {
+        return;
+    }
+    if let Some(as_tag) = tags.iter_mut().find(|t| t.starts_with("AS:i:")) {
+        *as_tag = format!("AS:i:{}", num_matches as i64 - edits as i64);
+    }
 }
 
 fn containment_tags(hit: &ContainmentHit, query_len: usize) -> Vec<String> {
@@ -1058,6 +1403,216 @@ mod tests {
         assert!(s.matches >= 12);
         assert_eq!(s.mismatches, 0);
         assert!(s.cigar.contains('='));
+    }
+
+    // ---- reference-padding gaps ----
+
+    const GENE: &str = "TTGACCATGCAGGCTAAC"; // 18 bp
+    const LEFT: &str = "GGGGCCCCAAAATTTTGGCC"; // 20 bp flank
+    const RIGHT: &str = "CAGTCAGTCAGTCAGTCAGT"; // 20 bp flank
+
+    fn stats_after_realign(q: &str, t: &str) -> (String, AlignmentStats) {
+        let mut qb = q.as_bytes().to_vec();
+        let mut tb = t.as_bytes().to_vec();
+        realign_ends_free(&mut qb, &mut tb, &default_penalties());
+        let a = Alignment {
+            score: 0,
+            query_aligned: String::from_utf8(qb).unwrap(),
+            text_aligned: String::from_utf8(tb).unwrap(),
+        };
+        let s = AlignmentStats::from_wfa(&a);
+        (a.query_aligned, s)
+    }
+
+    #[test]
+    fn terminal_pad_gaps_are_not_part_of_the_alignment() {
+        // Exact match inside a window padded by 20 bp on each side.
+        let t = format!("{LEFT}{GENE}{RIGHT}");
+        let q = format!("{}{GENE}{}", "-".repeat(20), "-".repeat(20));
+        let (_, s) = stats_after_realign(&q, &t);
+        assert_eq!(s.cigar, "18=");
+        assert_eq!(s.alignment_len, 18);
+        assert_eq!(s.target_consumed, 18, "reference span must exclude the flanks");
+        assert_eq!((s.deletions, s.edits), (0, 0));
+    }
+
+    #[test]
+    fn pad_gap_left_inside_the_trailing_end_is_moved_out() {
+        // The right flank happens to end with the gene's last two bases, so
+        // WFA may leave them beyond the 20 bp gap. Same cost, wrong report.
+        let right = format!("{}AC", &RIGHT[..18]);
+        let t = format!("{LEFT}{GENE}{right}");
+        let q = format!("{}{}{}{}", "-".repeat(20), &GENE[..16], "-".repeat(20), &GENE[16..]);
+        assert_eq!(q.len(), t.len());
+        let (q_fixed, s) = stats_after_realign(&q, &t);
+        assert_eq!(q_fixed, format!("{}{GENE}{}", "-".repeat(20), "-".repeat(20)));
+        assert_eq!(s.cigar, "18=", "an exact match must not carry an internal gap");
+        assert_eq!((s.alignment_len, s.target_consumed, s.edits), (18, 18, 0));
+    }
+
+    #[test]
+    fn pad_gap_left_inside_the_leading_end_is_moved_out() {
+        let left = format!("TTG{}", &LEFT[3..]);
+        let t = format!("{left}{GENE}{RIGHT}");
+        let q = format!("{}{}{}{}", &GENE[..3], "-".repeat(20), &GENE[3..], "-".repeat(20));
+        assert_eq!(q.len(), t.len());
+        let (q_fixed, s) = stats_after_realign(&q, &t);
+        assert_eq!(q_fixed, format!("{}{GENE}{}", "-".repeat(20), "-".repeat(20)));
+        assert_eq!(s.cigar, "18=");
+        assert_eq!((s.alignment_len, s.target_consumed, s.edits), (18, 18, 0));
+    }
+
+    #[test]
+    fn pad_gap_bought_with_a_borrowed_match_is_removed() {
+        // A divergent read: its last base differs from the reference, and the
+        // flank happens to end in that base. Globally, a 20 bp gap plus one
+        // match (46) beats one mismatch plus the terminal gap (50), so WFA
+        // reports a 20 bp deletion. With the reference end free the mismatch
+        // costs 4 and the gap 46.
+        let body = "ACGTTGCA".repeat(6); // 48 bp, read = body + "T"
+        let t = format!("{LEFT}{body}G{}T", &RIGHT[..19]);
+        let q = format!("{}{body}{}T", "-".repeat(20), "-".repeat(20));
+        assert_eq!(q.len(), t.len());
+        let before = AlignmentStats::from_wfa(&Alignment {
+            score: 0,
+            query_aligned: q.clone(),
+            text_aligned: t.clone(),
+        });
+        assert_eq!((before.deletions, before.alignment_len), (20, 69));
+        let (q_fixed, s) = stats_after_realign(&q, &t);
+        assert_eq!(q_fixed, format!("{}{body}T{}", "-".repeat(20), "-".repeat(20)));
+        assert_eq!(s.cigar, "48=1X");
+        assert_eq!((s.alignment_len, s.target_consumed, s.deletions), (49, 49, 0));
+
+        // The same at the leading end, with the flank split into two gaps.
+        let t = format!("A{}C{}G{body}{RIGHT}", &LEFT[..9], &LEFT[..9]);
+        let q = format!("A{}C{}T{body}{}", "-".repeat(9), "-".repeat(9), "-".repeat(20));
+        assert_eq!(q.len(), t.len());
+        let (q_fixed, s) = stats_after_realign(&q, &t);
+        assert_eq!(s.deletions, 0, "{q_fixed}");
+        assert_eq!(s.alignment_len, 51);
+        assert!(s.matches >= 48);
+    }
+
+    #[test]
+    fn real_indels_are_left_alone() {
+        // (a) a deletion in the middle of the query: nowhere near an end.
+        let body = "ACGTTGCA".repeat(20); // 160 bp
+        let t = format!("{}TTTTT{}", &body[..80], &body[80..]);
+        let q = format!("{}-----{}", &body[..80], &body[80..]);
+        let (q_fixed, s) = stats_after_realign(&q, &t);
+        assert_eq!(q_fixed, q, "an internal deletion must not move");
+        assert_eq!(s.cigar, "80=5D80=");
+
+        // (b) a 2 bp deletion ten bases from the end pays for itself.
+        let t = "ACGTACGTACGTACGTTTGATTCCAGAC";
+        let q = "ACGTACGTACGTACGT--GATTCCAGAC";
+        let (q_fixed, s) = stats_after_realign(q, t);
+        assert_eq!(q_fixed, q);
+        assert_eq!(s.cigar, "16=2D10=");
+
+        // (c) a deletion near the end that pays for itself: 6 bp missing from
+        // the read, followed by 14 bases that match only after the gap.
+        let head = "GATTACAGGCTTAACCGTGA"; // 20 bp
+        let tail = "CCATGGTTCAAGTC"; // 14 bp
+        let t = format!("{LEFT}{head}TTTTTT{tail}{RIGHT}");
+        let q = format!("{}{head}------{tail}{}", "-".repeat(20), "-".repeat(20));
+        let (q_fixed, s) = stats_after_realign(&q, &t);
+        assert_eq!(q_fixed, q, "a real deletion must stay where it is");
+        assert_eq!(s.cigar, "20=6D14=");
+    }
+
+    #[test]
+    fn divergent_short_reads_carry_no_flank_deletion() {
+        // End to end through the real aligner: reads of 40–150 bp with 5% or
+        // 15% random substitutions (no indels), aligned against the true locus
+        // padded by random 20 bp flanks. No read has an indel, so no report
+        // may claim a flank-sized deletion, and none may score worse than the
+        // gapless truth once the flanks are free.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut checked = 0usize;
+        for round in 0..1200u32 {
+            let len = [40usize, 75, 150][(round % 3) as usize];
+            let rate = if round % 2 == 0 { 5 } else { 15 };
+            let mut dna = |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(next() & 3) as usize]).collect() };
+            let locus = dna(len);
+            let (left, right) = (dna(20), dna(20));
+            let mut read = locus.clone();
+            let mut true_matches = len;
+            for b in read.iter_mut() {
+                if next() % 100 < rate {
+                    let shift = 1 + (next() % 3) as usize;
+                    let i = b"ACGT".iter().position(|x| x == b).unwrap();
+                    *b = b"ACGT"[(i + shift) % 4];
+                    true_matches -= 1;
+                }
+            }
+            let prep = AlignPrep {
+                query_oriented: read,
+                t: [left, locus, right].concat(),
+                extract_window_start: 0,
+            };
+            let aln = wfa_run(&prep).expect("alignment");
+            let s = AlignmentStats::from_wfa(&aln);
+            assert!(
+                s.deletions < 4,
+                "len {len} rate {rate}%: {} deleted bases reported\n{}\n{}",
+                s.deletions, aln.query_aligned, aln.text_aligned
+            );
+            assert_eq!(s.query_consumed, len);
+            // Never worse, under ends-free scoring, than the gapless truth.
+            let mut cost = 4 * s.mismatches;
+            let mut run = 0usize;
+            for (qb, tb) in aln.query_aligned.bytes().zip(aln.text_aligned.bytes()) {
+                if (qb == b'-') != (tb == b'-') {
+                    run += 1;
+                } else if run > 0 {
+                    cost += 6 + 2 * run;
+                    run = 0;
+                }
+            }
+            let lead = aln.query_aligned.bytes().take_while(|&b| b == b'-').count();
+            if lead > 0 {
+                cost -= 6 + 2 * lead; // the leading flank is free
+            }
+            assert!(
+                cost <= 4 * (len - true_matches),
+                "len {len} rate {rate}%: cost {cost}, the gapless alignment costs {}\n{}\n{}",
+                4 * (len - true_matches), aln.query_aligned, aln.text_aligned
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 1200);
+    }
+
+    #[test]
+    fn exact_match_in_padded_window_reports_clean_alignment() {
+        // End to end through the real aligner, for flanks that create the tie
+        // at the trailing end, at the leading end, and at neither.
+        let gene: String = (0..300)
+            .map(|i: u32| b"ACGT"[((i.wrapping_mul(2654435761) >> 13) & 3) as usize] as char)
+            .collect();
+        let (g0, gn) = (&gene[..2], &gene[gene.len() - 2..]);
+        for (left, right) in [
+            (LEFT.to_string(), format!("{}{gn}", &RIGHT[..18])),
+            (format!("{g0}{}", &LEFT[2..]), RIGHT.to_string()),
+            (LEFT.to_string(), RIGHT.to_string()),
+        ] {
+            let prep = AlignPrep {
+                query_oriented: gene.as_bytes().to_vec(),
+                t: format!("{left}{gene}{right}").into_bytes(),
+                extract_window_start: 0,
+            };
+            let aln = wfa_run(&prep).expect("alignment");
+            let s = AlignmentStats::from_wfa(&aln);
+            assert_eq!(s.cigar, "300=", "flanks {left} / {right}");
+            assert_eq!((s.alignment_len, s.target_consumed, s.edits), (300, 300, 0));
+            assert_eq!(leading_gap_consumed(&aln.query_aligned, &aln.text_aligned), 20);
+        }
     }
 
     #[test]

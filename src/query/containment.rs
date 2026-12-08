@@ -48,6 +48,35 @@ impl ColorSource for ColorIndex {
     }
 }
 
+/// Runtime switch for the ranking fixes (on by default): one credit per query
+/// position in `containment_rank`, and aligned hits ordered by what the
+/// alignment found rather than by the k-mer estimate. `DRAGON_RANK_FIX=0`
+/// restores the previous behaviour. For A/B measurement only.
+pub(crate) fn position_credit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("DRAGON_RANK_FIX").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
+/// Runtime switch for the intermediate exact-seed ladder (on by default).
+///
+/// `DRAGON_SEED_LADDER=0` restores the previous behaviour (solid k-mers, then
+/// straight to pigeonhole anchors), so both paths can be A/B-benchmarked with a
+/// single binary on identical inputs.
+fn seed_ladder_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("DRAGON_SEED_LADDER").as_deref(),
+            Ok("0") | Ok("off") | Ok("false")
+        )
+    })
+}
+
 /// A genome ranked by k-mer containment.
 #[derive(Clone, Debug)]
 pub struct ContainmentHit {
@@ -260,7 +289,116 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     // have ample solid anchors. `kmer_hits` here holds solid hits only.
     const MIN_SOLID_ANCHORS: usize = 30;
     let solid_weak = kmer_hits.len() < MIN_SOLID_ANCHORS;
-    if solid_weak && !pigeon_positions.is_empty() {
+
+    // ---- Intermediate exact-seed LADDER (runs BEFORE pigeonhole) ----
+    //
+    // Between "solid k-mer" (k=31) and "pigeonhole" (10-bp anchors) there was
+    // nothing, and that gap is where recall was lost at high divergence. On
+    // 127,016 S. aureus genomes at 15% divergence, 40 of the 48 missed 1 kb
+    // queries had ZERO exact 31-mers left — yet every one of the 300 queries
+    // still had ≥9 positions with an exact 19-mer (median 62) and ≥59 with an
+    // exact 15-mer. Those matches are abundant AND specific: a random 19-mer
+    // is expected ~0.001× in a 200 Mb unitig text, a random 10-mer ~200×. The
+    // pigeonhole anchors are also searched on the forward strand only, so a
+    // locus whose unitigs are stored reverse-complemented yields noise alone.
+    //
+    // So when solid anchoring is weak we first look for exact matches of the
+    // query at k=19 (then k=15 if 19 is still sparse), on BOTH strands, at
+    // every position that has no anchor yet. If that gives enough anchored
+    // positions the pigeonhole pass is skipped entirely: precise anchors, no
+    // candidate flood. Pigeonhole remains the last resort.
+    const LADDER_KS: [usize; 2] = [19, 15];
+    /// Anchored query positions at which the ladder is trusted on its own.
+    const MIN_LADDER_POSITIONS: usize = 8;
+    /// Tighter than `max_seed_freq`: a short exact match that occurs this often
+    /// is low-complexity/repeat sequence and carries no placement signal.
+    const LADDER_MAX_FREQ: usize = 512;
+    let mut ladder_strong = false;
+    // Smallest ladder k actually searched (None = ladder did not run).
+    let mut ladder_min_k: Option<usize> = None;
+    if solid_weak && seed_ladder_enabled() {
+        let mut anchored = vec![false; query.len()];
+        for kh in &kmer_hits {
+            anchored[kh.qpos] = true;
+        }
+        let mut n_anchored = anchored.iter().filter(|&&a| a).count();
+        let ladder_freq = max_seed_freq.min(LADDER_MAX_FREQ);
+        for &lk in LADDER_KS.iter() {
+            if lk >= kmer_size || query.len() < lk {
+                continue;
+            }
+            ladder_min_k = Some(lk);
+            for p in 0..=(query.len() - lk) {
+                if anchored[p] {
+                    continue;
+                }
+                let fwd = &query[p..p + lk];
+                let has_ambig = fwd
+                    .iter()
+                    .any(|&b| !matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'));
+                if has_ambig {
+                    continue;
+                }
+                let rc = reverse_complement(fwd);
+                let mut position_hit = false;
+                // Forward first, then reverse — same order and same SeedHit
+                // convention (query_pos = forward-strand window start) as the
+                // solid pass, so direct_align treats both identically.
+                for (kmer, is_reverse) in [(fwd.to_vec(), false), (rc, true)] {
+                    let positions = fm_index.search(&kmer);
+                    if positions.is_empty() || positions.len() > ladder_freq {
+                        continue;
+                    }
+                    let mut seen = RoaringBitmap::new();
+                    let mut unitigs: Vec<u32> = Vec::new();
+                    let mut seeds: Vec<SeedHit> = Vec::new();
+                    for &pos in &positions {
+                        if let Some((unitig_id, offset)) = fm_index.position_to_unitig(pos) {
+                            if seen.insert(unitig_id) {
+                                unitigs.push(unitig_id);
+                                seeds.push(SeedHit {
+                                    unitig_id,
+                                    offset,
+                                    query_pos: p,
+                                    match_len: lk,
+                                    is_reverse,
+                                    sa_count: positions.len(),
+                                });
+                                unitig_colors.entry(unitig_id).or_insert_with(|| {
+                                    if let Some(cache) = kmer_cache {
+                                        if let Some(bm) = cache.get_colors(unitig_id) {
+                                            return bm.clone();
+                                        }
+                                    }
+                                    color_index.get_colors(unitig_id).unwrap_or_default()
+                                });
+                            }
+                        }
+                    }
+                    if !unitigs.is_empty() {
+                        kmer_hits.push(KmerHit { qpos: p, is_reverse, unitigs, seeds });
+                        position_hit = true;
+                    }
+                }
+                if position_hit {
+                    anchored[p] = true;
+                    n_anchored += 1;
+                }
+            }
+            if n_anchored >= MIN_LADDER_POSITIONS {
+                ladder_strong = true;
+                break;
+            }
+        }
+        log::debug!(
+            "[containment] seed ladder: down to k={:?}, {} anchored query positions, {}",
+            ladder_min_k,
+            n_anchored,
+            if ladder_strong { "pigeonhole skipped" } else { "falling back to pigeonhole" }
+        );
+    }
+
+    if solid_weak && !ladder_strong && !pigeon_positions.is_empty() {
         let anchor_cfg = if cross_species {
             crate::query::spaced_seed::AnchorConfig::for_cross_species()
         } else {
@@ -338,7 +476,14 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
             (*uid, weight)
         })
         .collect();
-    by_weight.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Ties are broken by unitig id. `unitig_colors` is a HashMap, whose iteration
+    // order changes from run to run, so without this the same command could pick
+    // a different candidate set each time equal-weight unitigs straddled the cap.
+    by_weight.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let mut candidate_set = RoaringBitmap::new();
     for (uid, _) in &by_weight {
@@ -366,58 +511,126 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     let mut genome_shared: HashMap<u32, usize> = HashMap::new();
     let mut genome_info: HashMap<u32, f64> = HashMap::new();
     let mut genome_seeds: HashMap<u32, Vec<SeedHit>> = HashMap::new();
-    let mut counted_positions = vec![false; query.len()];
 
+    // Seeds: every unitig a hit lands on anchors the genomes that carry it.
     for kh in &kmer_hits {
         for (idx, uid) in kh.unitigs.iter().enumerate() {
             let colors = match unitig_colors.get(uid) {
                 Some(c) => c,
                 None => continue,
             };
-            let credited = colors & &candidate_set;
-            if credited.is_empty() {
-                continue;
-            }
-            let cardinality = colors.len();
-            let ic = if cardinality > 0 && total_genomes > 0 {
-                (total_genomes as f64 / cardinality as f64).log2()
-            } else {
-                0.0
-            };
-            let count_this = !counted_positions[kh.qpos];
             let seed = &kh.seeds[idx];
-            for genome_id in credited.iter() {
-                if count_this {
-                    *genome_shared.entry(genome_id).or_insert(0) += 1;
-                    // Gate IC with the same per-position guard as genome_shared;
-                    // otherwise a position matched on both strands double-adds IC
-                    // and skews the (info-score) ranking.
-                    *genome_info.entry(genome_id).or_insert(0.0) += ic;
-                }
+            for genome_id in (colors & &candidate_set).iter() {
                 let bucket = genome_seeds.entry(genome_id).or_default();
                 if bucket.len() < max_seeds_per_genome {
                     bucket.push(seed.clone());
                 }
             }
         }
-        // Mark this query position counted (forward strand runs first).
-        if !kh.is_reverse {
-            counted_positions[kh.qpos] = true;
+    }
+
+    // Evidence: one credit per QUERY POSITION, not per unitig.
+    //
+    // A k-mer shorter than the graph's k is not confined to one unitig:
+    // neighbouring unitigs overlap by k-1 bases, so a short k-mer that falls
+    // in an overlap is found in both, and next to a variant in every arm of
+    // the bubble. Crediting a genome once per unitig counted such a position
+    // two or three times. Two things followed, measured on 127,016 S. aureus
+    // genomes with unmutated 150 bp reads (searched at k=18): containment
+    // saturated at 1.0 for genomes that differ from the read at four
+    // positions, and the IDF score rewarded a genome for carrying a RARE
+    // variant inside the read, because its private arm added high-information
+    // credits. The genomes sent to the aligner were then the divergent ones:
+    // the reported best hit was an exact match for 52 of 300 reads, although
+    // every read has exact copies in the collection.
+    //
+    // A position now counts once for every genome that holds its k-mer on
+    // any unitig and either strand, weighted by how many genomes do
+    // (IDF over the union). At the graph's own k each k-mer lies on a single
+    // unitig, so nothing changes there.
+    if position_credit_enabled() {
+        let mut by_pos: std::collections::BTreeMap<usize, RoaringBitmap> =
+            std::collections::BTreeMap::new();
+        for kh in &kmer_hits {
+            let holders = by_pos.entry(kh.qpos).or_default();
+            for uid in &kh.unitigs {
+                if let Some(colors) = unitig_colors.get(uid) {
+                    *holders |= colors;
+                }
+            }
+        }
+        for holders in by_pos.values() {
+            let cardinality = holders.len();
+            let credited = holders & &candidate_set;
+            if credited.is_empty() {
+                continue;
+            }
+            let ic = if cardinality > 0 && total_genomes > 0 {
+                (total_genomes as f64 / cardinality as f64).log2().max(0.0)
+            } else {
+                0.0
+            };
+            for genome_id in credited.iter() {
+                *genome_shared.entry(genome_id).or_insert(0) += 1;
+                *genome_info.entry(genome_id).or_insert(0.0) += ic;
+            }
+        }
+    } else {
+        // Previous crediting, kept for A/B measurement only.
+        let mut counted_positions = vec![false; query.len()];
+        for kh in &kmer_hits {
+            for uid in kh.unitigs.iter() {
+                let colors = match unitig_colors.get(uid) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                let credited = colors & &candidate_set;
+                if credited.is_empty() {
+                    continue;
+                }
+                let cardinality = colors.len();
+                let ic = if cardinality > 0 && total_genomes > 0 {
+                    (total_genomes as f64 / cardinality as f64).log2()
+                } else {
+                    0.0
+                };
+                if !counted_positions[kh.qpos] {
+                    for genome_id in credited.iter() {
+                        *genome_shared.entry(genome_id).or_insert(0) += 1;
+                        *genome_info.entry(genome_id).or_insert(0.0) += ic;
+                    }
+                }
+            }
+            if !kh.is_reverse {
+                counted_positions[kh.qpos] = true;
+            }
         }
     }
+
+    // Trials behind the containment estimate. Without the ladder that is the
+    // number of sampled solid k-mers. When the ladder ran, every query position
+    // was examined at its smallest k, so the denominator is all positions and
+    // the k-mer length entering the ANI estimate is that k (containment of
+    // 19-mers, not 31-mers). `shared` is clamped so a position credited by
+    // more than one pass can never push containment above 1.
+    let (n_trials, ani_k) = match ladder_min_k {
+        Some(lk) => (query.len() - lk + 1, lk),
+        None => (n_sampled, kmer_size),
+    };
 
     // Build ranked results
     let mut hits: Vec<ContainmentHit> = genome_shared
         .into_iter()
         .map(|(genome_id, shared)| {
-            let containment = shared as f64 / n_sampled.max(1) as f64;
-            let (bp, bp_hc) = bayesian_probs(shared, n_sampled);
-            let bani = bayesian_ani(shared, n_sampled, kmer_size);
+            let shared = shared.min(n_trials.max(1));
+            let containment = shared as f64 / n_trials.max(1) as f64;
+            let (bp, bp_hc) = bayesian_probs(shared, n_trials);
+            let bani = bayesian_ani(shared, n_trials, ani_k);
             ContainmentHit {
                 genome_id,
                 containment,
                 shared_kmers: shared,
-                total_query_kmers: n_sampled,
+                total_query_kmers: n_trials,
                 info_score: genome_info.get(&genome_id).copied().unwrap_or(0.0),
                 bayes_prob: bp,
                 bayes_prob_hc: bp_hc,
@@ -451,6 +664,10 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
                 let b_score = b.bayes_prob.unwrap_or(b.containment);
                 b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal)
             })
+            // Deterministic order among genomes with identical evidence (a
+            // conserved gene ties across thousands of genomes): which of them
+            // reach the aligner must not depend on HashMap iteration order.
+            .then_with(|| a.genome_id.cmp(&b.genome_id))
     });
 
     hits
