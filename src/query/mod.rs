@@ -645,7 +645,14 @@ pub fn search_with_overlays(
             let b_score = b.tags.iter()
                 .find_map(|t| t.strip_prefix("AS:i:").and_then(|v| v.parse::<f64>().ok()))
                 .unwrap_or(0.0);
-            b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal)
+            // Equal scores are ordered by target, not by which shard happened
+            // to finish first, so the same command always reports the same hits.
+            b_score
+                .partial_cmp(&a_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.target_name.cmp(&b.target_name))
+                .then_with(|| a.target_start.cmp(&b.target_start))
+                .then_with(|| a.strand.cmp(&b.strand))
         });
 
         // Per-genome deduplication
@@ -766,7 +773,14 @@ pub fn search_multi_index(
             let b_score = b.tags.iter()
                 .find_map(|t| t.strip_prefix("AS:i:").and_then(|v| v.parse::<f64>().ok()))
                 .unwrap_or(0.0);
-            b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal)
+            // Equal scores are ordered by target, not by which shard happened
+            // to finish first, so the same command always reports the same hits.
+            b_score
+                .partial_cmp(&a_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.target_name.cmp(&b.target_name))
+                .then_with(|| a.target_start.cmp(&b.target_start))
+                .then_with(|| a.strand.cmp(&b.strand))
         });
         let mut seen = HashSet::new();
         result.alignments.retain(|record| seen.insert(record.target_name.clone()));
