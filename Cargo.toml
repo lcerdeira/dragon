@@ -8,6 +8,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/lcerdeira/dragon"
 
 [dependencies]
+# A thread-caching allocator. The query loop allocates heavily -- a fresh
+# RoaringBitmap per distinct unitig per query, thousands of small allocations
+# -- and under several threads the system allocator became the bottleneck:
+# measured 1.00x speedup at 2 cores and 0.74x at 4, i.e. slower with more CPU.
+mimalloc = { version = "0.1", default-features = false }
+
 # Core bioinformatics
 fm-index = "0.2"
 roaring = "0.10"
