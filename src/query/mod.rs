@@ -325,6 +325,26 @@ pub fn search(
 ) -> Result<Vec<QueryResult>> {
     log::info!("Loading index from {:?}", config.index_dir);
 
+    // Phase timing. Half of a single-core typing run was measured to be serial
+    // (docs/design/scaling-limit.md): speedup tops out at 2.11x however many
+    // cores are given, and which phase accounts for that half was never timed.
+    // These marks are the cheapest way to find out -- one Instant per phase
+    // boundary, logged at info, so a normal run reports where its time went
+    // without a profiler and without a rebuild.
+    let t_start = std::time::Instant::now();
+    macro_rules! phase {
+        ($name:expr, $since:expr) => {{
+            let now = std::time::Instant::now();
+            log::info!(
+                "[phase] {:<22} {:>8.1} s  (cumulative {:.1} s)",
+                $name,
+                now.duration_since($since).as_secs_f64(),
+                now.duration_since(t_start).as_secs_f64()
+            );
+            now
+        }};
+    }
+
     // Load index components (memory-mapped)
     let fm_index = crate::index::fm::load_fm_index(&config.index_dir)?;
     let color_index = crate::index::color::load_color_index(&config.index_dir)?;
@@ -343,6 +363,7 @@ pub fn search(
     // Reconstruct UnitigSet from FM-index text + cumulative lengths
     let unitig_lengths: Vec<u64> = fm_index.cumulative_lengths.lengths().to_vec();
     let unitigs = crate::index::unitig::UnitigSet::from_fm_text(&fm_index.text, &unitig_lengths);
+    let t_mark = phase!("index load", t_start);
 
     // Initialize ML seed scorer (unless disabled)
     let _scorer = if config.no_ml {
@@ -375,6 +396,7 @@ pub fn search(
     // Parse queries
     let queries = crate::io::fasta::read_sequences(query_file)?;
     log::info!("Loaded {} queries", queries.len());
+    let t_mark = phase!("setup + queries", t_mark);
 
     /// Read VmRSS in MB from /proc/self/status. Linux-only; returns None elsewhere.
     fn rss_mb() -> Option<u64> {
@@ -425,6 +447,7 @@ pub fn search(
     } else {
         None
     };
+    let t_mark = phase!("kmer cache", t_mark);
 
     // ── Inner function: process one query against the already-loaded shard ────
     // Extracted so both the parallel and sequential paths share logic.
@@ -549,6 +572,8 @@ pub fn search(
         }
     };
 
+    let t_mark = phase!("pre-query setup", t_mark);
+
     // ── Execute: parallel (batch) or sequential ───────────────────────────────
     let results: Vec<QueryResult> = if use_batch {
         use rayon::prelude::*;
@@ -622,6 +647,12 @@ pub fn search(
     };
 
     log_rss!("after-direct_align");
+    let _ = phase!("query loop", t_mark);
+    log::info!(
+        "[phase] ---- total {:.1} s for {} queries",
+        t_start.elapsed().as_secs_f64(),
+        queries.len()
+    );
     Ok(results)
 }
 
