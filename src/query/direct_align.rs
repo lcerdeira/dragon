@@ -1783,10 +1783,21 @@ pub fn unitig_local_reference(
     // translates to X, which matches no catalogue rule, so genuine ambiguity
     // becomes an honest no-call instead of a guess.
     let mut votes: Vec<[u32; 4]> = vec![[0; 4]; span];
+    // One allocation per placed unitig, not two: a reverse-strand unitig is
+    // read backwards with its bases complemented in place of building its
+    // reverse complement as a second Vec. With the per-position seed budget a
+    // marker places far fewer unitigs than it did unbounded, but this is the
+    // inner loop of every marker of every sample, and the earlier unbounded
+    // version spent over an hour on one sample largely here.
     for (uid, p) in placed.iter() {
         let seq = unitigs.get_sequence(*uid);
-        let seq = if p.is_reverse { revcomp(&seq) } else { seq };
-        for (i, &b) in seq.iter().enumerate() {
+        let n = seq.len();
+        for i in 0..n {
+            let b = if p.is_reverse {
+                complement(seq[n - 1 - i])
+            } else {
+                seq[i]
+            };
             let pos = p.start + pad + i as i64;
             if pos < 0 || pos >= span as i64 {
                 continue;
@@ -1859,6 +1870,17 @@ fn reads_prep(
 /// Padding on each side of the query-space layout, so an alignment that runs
 /// slightly past the query's own span still has reference to land on.
 pub const UNITIG_REF_PAD: usize = 32;
+
+/// Complement of one base; anything that is not ACGT becomes `N`.
+fn complement(b: u8) -> u8 {
+    match b {
+        b'A' | b'a' => b'T',
+        b'T' | b't' => b'A',
+        b'C' | b'c' => b'G',
+        b'G' | b'g' => b'C',
+        _ => b'N',
+    }
+}
 
 /// Reverse complement, preserving anything that is not ACGT as `N`.
 fn revcomp(s: &[u8]) -> Vec<u8> {

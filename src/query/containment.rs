@@ -526,24 +526,31 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     // boundary, anchored on the wrong fragment). Scale ~1 seed per 16 bp of
     // query so seeds span the full gene, with a 64 floor for short queries.
     //
-    // On a READ-derived index this cap becomes a cap on how much of the gene
-    // can be seen at all, so it is lifted. The difference is what a seed buys
-    // in each case. Against assemblies a seed is an anchor: the window spans
+    // On a READ-derived index the SHAPE of this cap is what breaks, not its
+    // size. `kmer_hits` is ordered by query position, so a bucket that fills
+    // keeps a PREFIX of the gene and drops the rest. That is harmless against
+    // assemblies, where a seed is an anchor and the alignment window spans
     // min..max over the anchors, so a sparse set still covers the whole gene.
-    // Against reads the reference is assembled by placing each seed's unitig
-    // (`direct_align::unitig_local_reference`), so coverage is bounded by the
-    // distinct unitigs the kept seeds touch. `kmer_hits` is ordered by query
-    // position, so a full bucket drops every later seed and the layout gets a
-    // PREFIX of the gene. Measured on CRyPTIC reads: katG kept 138 seeds that
-    // between them covered 833 of 2,223 bp (37.5%) and produced no alignment,
-    // while containment reported every query k-mer present — the graph had the
-    // whole gene and the cap hid two thirds of it.
+    // Against reads it is fatal: the reference is assembled by PLACING each
+    // seed's unitig (`direct_align::unitig_local_reference`), so the cap
+    // becomes a cap on how much of the gene can be seen at all. Measured on
+    // CRyPTIC reads, katG kept 138 seeds covering 833 of 2,223 bp and produced
+    // no alignment, while containment reported every query k-mer present --
+    // the graph held the whole gene and the cap hid two thirds of it.
     //
-    // Lifting it is cheap precisely where it matters: a reads index holds one
-    // genome, so the per-genome bound it enforces across a large corpus is
-    // bounding nothing.
+    // Removing the cap entirely was the wrong correction and is recorded here
+    // so it is not tried again: one sample spent over an hour on a single
+    // typing run, because each marker then placed thousands of unitigs and the
+    // layout allocates per placed unitig.
+    //
+    // Instead the budget is spent EVENLY. Containment already samples at most
+    // `TARGET_SAMPLES` query positions, so allowing a fixed number of seeds per
+    // sampled position and sizing the per-genome bucket to match means the
+    // bucket can never fill early: every sampled position keeps its share, the
+    // layout spans the whole gene, and the total stays bounded.
+    const SEEDS_PER_POSITION: usize = 8;
     let max_seeds_per_genome: usize = if reads_derived {
-        usize::MAX
+        TARGET_SAMPLES * SEEDS_PER_POSITION
     } else {
         (query.len() / 16).max(64)
     };
@@ -553,7 +560,17 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
 
     // Seeds: every unitig a hit lands on anchors the genomes that carry it.
     for kh in &kmer_hits {
-        for (idx, uid) in kh.unitigs.iter().enumerate() {
+        // Per-position budget, spent on the most SPECIFIC unitigs first. A
+        // seed's `sa_count` is how often it occurs in the database, so the
+        // smallest ones localise the query best; a repeat that lands on
+        // hundreds of unitigs should not spend a whole position's budget.
+        let mut order: Vec<usize> = (0..kh.unitigs.len()).collect();
+        if reads_derived && order.len() > SEEDS_PER_POSITION {
+            order.sort_unstable_by_key(|&i| kh.seeds[i].sa_count);
+            order.truncate(SEEDS_PER_POSITION);
+        }
+        for idx in order {
+            let uid = &kh.unitigs[idx];
             let colors = match unitig_colors.get(uid) {
                 Some(c) => c,
                 None => continue,
