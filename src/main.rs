@@ -1,11 +1,3 @@
-/// Queries allocate heavily -- a RoaringBitmap per distinct unitig, thousands
-/// of small allocations per query -- which made the system allocator the
-/// serialisation point: on 1,112 markers the measured speedup was 1.00x at two
-/// cores and 0.74x at four, so more CPU made Dragon slower. A thread-caching
-/// allocator gives each worker its own arena.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
