@@ -76,3 +76,9 @@ publish/aws-open-data/application.md
 
 # Scratch query/hit dumps from interactive debugging
 hits*.tsv
+
+# Sphinx output. Read the Docs builds the documentation from source on its own,
+# so a checked-in copy is never the one anyone reads -- it only goes stale and
+# contradicts the source. A stale copy here kept serving a thread-scaling claim
+# that the source had already corrected.
+docs/_build/

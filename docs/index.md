@@ -83,6 +83,7 @@ api/modules
 
 design/typing-and-genotyping
 design/reads-mode-architecture
+design/scaling-limit
 design/typing-validation-data
 design/ethambutol-gap-analysis
 design/BUG-path-reconstruction-similar-genomes
