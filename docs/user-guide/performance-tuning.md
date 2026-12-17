@@ -54,37 +54,30 @@ dragon search \
 
 ## Threads: what `-j` does and does not buy
 
-Raising `-j` does not make a typing run faster. Measured on one node, one
-staged index, 500 *M. tuberculosis* genomes against the 1,112-marker catalogue,
-with only the thread count changed:
+**What `-j` did before version 0.1.1: nothing.** It was parsed, stored in the
+search configuration and never read. Query and typing work ran on rayon's
+default pool — one thread per core the process could see — so the flag changed
+no behaviour at all. Only `dragon index` honoured it, because it passes the
+value to the graph builder directly. This is fixed: `-j` now sizes the thread
+pool for every command.
 
-| `-j` | wall time | speedup | peak RAM |
-|------|-----------|---------|----------|
-| 1 | 2,620 s | 1.00x | 2.4 GB |
-| 2 | 2,384 s | 1.10x | 2.3 GB |
-| 4 | 2,345 s | 1.12x | 2.3 GB |
-| 8 | 2,357 s | 1.11x | 2.4 GB |
-| 16 | 2,407 s | 1.09x | 2.1 GB |
+**So how does `dragon type` scale with threads? We do not know yet.** The sweep
+that was supposed to answer it was invalid for exactly the reason above: every
+point ran inside one 32-core allocation, so `-j 1` through `-j 32` ran the same
+configuration thirty-two times and measured its noise. Any figure quoted from
+before the fix should be ignored. A corrected measurement is in progress; the
+record is in [the scaling-limit note](../design/scaling-limit.md).
 
-Throughput plateaus at roughly 1.1x from two cores on. The cores are genuinely
-busy — per-process CPU accounting shows 0.99, 3.93, 15.4, 31.1 and 61.1 cores
-in use when 1, 4, 16, 32 and 64 are requested — so this is contention inside
-the process, not idle threads and not I/O: staging a 79 GB index from shared
-NFS onto node-local disk left the curve unchanged. We are working on it.
+**What is measured, and does not depend on threading:**
 
-**What this means for you:**
-
-- **Do not reserve a large node for `dragon type`.** Two cores and a few GB of
-  RAM get you the same throughput as sixty-four. A full species-scale
-  collection (10,584 genomes, 1,112 markers) types in 5.2 h on a *single* core
-  in 93.6 GB; a 500-genome collection in 30 min in under 3 GB.
-- **Scale out, not up.** Independent samples are independent work. Running one
-  sample per job (a SLURM array, say) does scale linearly, because the
-  contention is within a process rather than between them. A 24-sample
-  validation cohort that took ~10 h as a serial loop finished in ~30 min as 24
-  concurrent single-sample jobs on 8 cores each.
-- `dragon index` is a different matter and does use `-j` effectively; the
-  figures below are index-build figures.
+- A full species-scale collection (10,584 genomes, 1,112 markers) types in 5.2 h
+  on a *single* core with a 93.6 GB peak; a 500-genome collection in about
+  30 min in under 3 GB. Single-core performance is good and the footprint is
+  small.
+- **Independent samples scale across processes.** A 24-sample validation cohort
+  took roughly ten hours as a serial loop and about thirty minutes as 24
+  concurrent single-sample jobs on eight cores each. Whatever the within-process
+  answer turns out to be, one sample per job is a sound way to parallelise.
 
 ## Scaling guidelines
 

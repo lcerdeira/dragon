@@ -538,6 +538,38 @@ enum Commands {
     },
 }
 
+/// Size rayon's global pool from `--threads`/`-j`.
+///
+/// Without this, `-j` is accepted, stored in `SearchConfig::threads` and never
+/// read: the query path's `par_iter` runs on rayon's default pool, which is one
+/// thread per logical core the process can see. Two consequences, both real.
+///
+/// For users, `-j` silently did nothing for `search` and `type`; only
+/// `index` honoured it, by passing it to the graph builder directly.
+///
+/// For measurement, it invalidated a thread-scaling sweep: running `-j 1`
+/// through `-j 32` inside a single 32-core allocation ran the SAME
+/// configuration thirty-two-fold and measured its noise. The apparent "1.1x
+/// plateau" was that artefact. Numbers from before this fix mean nothing unless
+/// each point had its own core allocation.
+///
+/// Called once per invocation, before any parallel work. A failure here is not
+/// fatal -- it only means the default pool stands -- but it is reported, since
+/// silently ignoring the flag is the bug being fixed.
+fn install_thread_pool(threads: usize) {
+    if threads == 0 {
+        return; // 0 means "let rayon decide", which is its default anyway
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build_global() {
+        Ok(()) => log::debug!("rayon global pool: {} threads", threads),
+        Err(e) => log::warn!(
+            "could not set the thread pool to {} threads ({e}); \
+             rayon's default of one per core is in effect",
+            threads
+        ),
+    }
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -700,6 +732,7 @@ fn main() -> Result<()> {
                 _ => (max_target_seqs, min_identity, min_query_coverage, !no_batch, !no_parallel_shards, false),
             };
 
+            install_thread_pool(effective_threads);
             let config = dragon::query::SearchConfig {
                 index_dir: index.clone().into(),
                 min_seed_len,
@@ -863,6 +896,7 @@ fn main() -> Result<()> {
                 .join(format!("dragon_type_query_{}.fa", std::process::id()));
             std::fs::write(&query_path, fasta).context("writing marker query FASTA")?;
 
+            install_thread_pool(threads);
             let config = dragon::query::SearchConfig {
                 index_dir: index.clone().into(),
                 min_seed_len: 15,

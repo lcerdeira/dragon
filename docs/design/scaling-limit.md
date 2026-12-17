@@ -8,15 +8,49 @@ inferences here turned out to be wrong.
 
 ## Status
 
-**Measured and reproducible.** Throughput plateaus at ~1.1x from two threads to
-thirty-two. Single-thread performance is good and memory use is low.
+**RETRACTED, 17 December 2026.** Everything this note previously reported about
+thread scaling was measured with an instrument that did not vary what it
+claimed to vary. `--threads`/`-j` was parsed, stored in `SearchConfig::threads`
+and **never read**: there was no `ThreadPoolBuilder` and no `RAYON_NUM_THREADS`
+anywhere in the source, so query and typing work always ran on rayon's default
+pool of one thread per visible core. Running `-j 1` through `-j 32` inside a
+single 32-core SLURM allocation therefore ran the *same configuration* thirty-two
+times. The "~1.1x plateau" was that artefact and nothing else.
 
-**Not established.** The cause. In particular, memory bandwidth is a *candidate*
-and not a finding; see "Indirect evidence" below.
+The flag now sizes the global pool (`install_thread_pool`, `src/main.rs`), and
+the sweep is being repeated.
+
+**What survives the retraction**, because it never depended on the thread count:
+
+- Single-core performance and footprint: 10,584 genomes against 1,112 markers in
+  18,875 s with a 93.6 GB peak; 500 genomes in ~1,780 s in 2.7 GB.
+- Independent samples scale across *processes*: a 24-sample cohort took ~10 h as
+  a serial loop and ~30 min as 24 concurrent single-sample jobs.
+- The abstract access-pattern benchmark (below), which sets its own pool
+  explicitly with `ThreadPoolBuilder` and so was never affected.
+
+**What does not survive**: the plateau, the inference that the limit is
+contention inside the process, and the three "refutations" below insofar as they
+were refutations *of that plateau*. NFS and nested rayon remain genuinely ruled
+out as mechanisms — the first by a direct storage change, the second by reading
+where the inner `par_iter`s live — but neither was ever tested against a real
+variation in thread count. The allocator A/B is the clearest casualty: both
+binaries ran on the same default pool, so it compared allocators at one
+effective thread count and not across several.
 
 **Not claimed anywhere.** No multicore speedup claim appears in the README,
-documentation or manuscript, and none should be added without a measurement in
-this file to support it.
+documentation or manuscript; all three now say the behaviour is unmeasured.
+
+## How this got past three rounds of diagnosis
+
+Worth recording, because the failure was methodological rather than technical.
+Each round asked "what is the cause of the plateau" and none asked "is the
+plateau real". The CPU-occupancy figures (0.99, 3.93, 15.4, 31.1, 61.1 cores in
+use) made it look as though thread count was under control, but those came from
+a *different* job set in which each point had its own `--cpus-per-task`, so the
+cgroup — not the flag — was doing the limiting. Mixing figures from two job
+designs is what hid the defect. Any future sweep must verify that the knob moves
+before interpreting what it moves.
 
 ## Keep these four quantities apart
 
