@@ -77,6 +77,16 @@ api/cli
 api/modules
 ```
 
+```{toctree}
+:maxdepth: 1
+:caption: Design notes
+
+design/typing-and-genotyping
+design/reads-mode-architecture
+design/ethambutol-gap-analysis
+design/BUG-path-reconstruction-similar-genomes
+```
+
 ## Citation
 
 > Cerdeira, L. (2026). Dragon: a cloud-native, signal-aware aligner for surveillance-scale microbial genomics. *In preparation.*
