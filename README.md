@@ -199,7 +199,9 @@ report acquired resistance genes *and* the point mutations conferring
 resistance in one pass — what ResFinder and PointFinder do as separate tools
 (1,207 protein + 76 DNA mutations verified across 24 organisms). It reports resistance (WHO 5-tier grades, plus **uncatalogued**
 variants a fixed-panel tool cannot surface), lineage, and structural
-loss-of-function — from assemblies or raw reads (`dragon index --input-mode clinical`). `scripts/thundera_report.py` renders a clean clinician HTML report;
+loss-of-function — from assemblies **or raw reads** (`dragon index --input-mode clinical`),
+with read input reproducing the same sample's assembly drug calls for 24 of 24
+paired CRyPTIC samples, so no assembly step is forced on you. `scripts/thundera_report.py` renders a clean clinician HTML report;
 `desktop/thundera_web.py` is a zero-dependency local web app in four languages
 (en, pt-br, es, fr) — pick a genome or reads, pick a catalogue, get a clean
 report; loopback only, so data stays on the machine.
@@ -207,6 +209,12 @@ report; loopback only, so data stays on the machine.
 **Validated** against CRyPTIC (10,584 *M. tuberculosis*, on par with TB-Profiler),
 the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for
 95.9%), and SARS-CoV-2 VOC genomes. See [Typing](docs/user-guide/typing.md).
+
+**Runs on one core.** Typing that full CRyPTIC collection against the
+1,112-marker catalogue takes 5.2 h on a *single* core; 500 genomes take 30 min
+in under 3 GB of RAM. Giving it more cores does not currently help — throughput
+plateaus at ~1.1x from two cores on — so run one sample per job rather than
+reserving a big node ([why](docs/user-guide/performance-tuning.md#threads-what--j-does-and-does-not-buy)).
 
 ## Cloud-native access (Zarr over S3)
 

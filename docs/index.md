@@ -83,8 +83,12 @@ api/modules
 
 design/typing-and-genotyping
 design/reads-mode-architecture
+design/typing-validation-data
 design/ethambutol-gap-analysis
 design/BUG-path-reconstruction-similar-genomes
+design/paths-bin-v3
+design/paths-bin-v4-lazy-access
+SESSION-REPORT-2026-12-06
 ```
 
 ## Citation

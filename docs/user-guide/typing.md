@@ -158,7 +158,59 @@ index and read back automatically by `dragon type`, so it cannot be forgotten.
 `--min-abundance` (the de Bruijn multiplicity filter that removes
 sequencing-error k-mers) defaults from the mode and can be overridden. Filtering
 harder is not always better: on a low-biomass specimen the target organism's own
-k-mers are rare too.
+k-mers are rare too — and on a read-derived graph it will not rescue a bad
+alignment either. Raising it from 2 to 5 on a CRyPTIC sample lifted unitig N50
+from 49 bp to 5,169 bp and moved *katG* identity from 0.528 to 0.487, i.e.
+nowhere. If read-mode identity looks wrong, graph quality is not the lever.
+
+### How read input is typed
+
+The two input kinds take different routes inside the aligner, and the reason is
+worth knowing if you are reading identities.
+
+Dragon stores one unitig path per input **file**, walked in input order. For an
+assembly that walk reconstructs the genome, so a reference window can be cut
+straight out of it. For a FASTQ it is a concatenation of thousands of read-paths
+in read order — not a genome — so a window cut from it splices unrelated
+fragments together. On read input Dragon therefore builds the reference from the
+unitigs the query's seeds hit, each placed at the position its own seed implies
+in query coordinates, using no stored path at all.
+
+Two consequences you will see in the output:
+
+- **Identity tracks read evidence.** A marker with unitig evidence over 70% of
+  its length reports ~0.70 identity, because uncovered positions are held as
+  `N` rather than filled in with whatever sat next to them in the file. A low
+  identity on read input is a statement about coverage, not necessarily about
+  the allele.
+- **Ambiguity is a no-call, not a guess.** Where several unitigs cover one
+  position, the base is decided by a vote weighted by how many query bases
+  matched each unitig exactly. A tie stays `N`, an `N` codon translates to an
+  undetermined residue, and an undetermined residue matches no catalogue rule —
+  so a gap or a tie can never produce a false resistance call. This is also why
+  read input sometimes returns a parent lineage where an assembly resolves a
+  sublineage: the deeper barcode positions had no decisive evidence.
+
+### Reads vs assembly, measured
+
+24 CRyPTIC samples with paired reads, assemblies and plate phenotypes, each
+typed from both inputs with the same catalogue:
+
+| | VME | ME | extra calls/sample | lineage = assembly |
+|---|---|---|---|---|
+| reads | 42.9% | 0.5% | 1.2 | 21/24 |
+| assembly | 42.9% | 0.5% | 1.2 | (reference) |
+
+**Drug calls from reads were identical to the same sample's assembly for 24 of
+24 samples.** The three lineage differences were less-resolved rather than
+wrong. The pooled very-major rate is a property of this small cohort's drug
+mix — it includes the new-drug classes that are not validated here — not of the
+read path, which is exactly what comparing both inputs on the same samples
+shows.
+
+Use `--min-identity 0.60 --min-query-coverage 0.40` on read input, as that
+cohort did. The defaults are tuned for assemblies and will filter out a marker
+whose partial read evidence you would rather see reported as partial.
 
 ## A clean report, in four languages
 

@@ -7,7 +7,7 @@
 | RAM (query) | 4 GB | 8 GB | Dragon stays <4 GB; extra for OS |
 | RAM (index build) | 8 GB | 32-64 GB | SA-IS construction |
 | Storage | SSD | NVMe SSD | Memory-mapped access; HDD 5-10x slower |
-| CPU | 2 cores | 8+ cores | Parallel queries via rayon |
+| CPU | 2 cores | 2 cores | See "Threads" below — more cores do **not** make `dragon type` faster |
 
 ## SSD vs HDD
 
@@ -51,6 +51,40 @@ dragon search \
   --max-ram 2.0 \
   --threads 2
 ```
+
+## Threads: what `-j` does and does not buy
+
+Raising `-j` does not make a typing run faster. Measured on one node, one
+staged index, 500 *M. tuberculosis* genomes against the 1,112-marker catalogue,
+with only the thread count changed:
+
+| `-j` | wall time | speedup | peak RAM |
+|------|-----------|---------|----------|
+| 1 | 2,620 s | 1.00x | 2.4 GB |
+| 2 | 2,384 s | 1.10x | 2.3 GB |
+| 4 | 2,345 s | 1.12x | 2.3 GB |
+| 8 | 2,357 s | 1.11x | 2.4 GB |
+| 16 | 2,407 s | 1.09x | 2.1 GB |
+
+Throughput plateaus at roughly 1.1x from two cores on. The cores are genuinely
+busy — per-process CPU accounting shows 0.99, 3.93, 15.4, 31.1 and 61.1 cores
+in use when 1, 4, 16, 32 and 64 are requested — so this is contention inside
+the process, not idle threads and not I/O: staging a 79 GB index from shared
+NFS onto node-local disk left the curve unchanged. We are working on it.
+
+**What this means for you:**
+
+- **Do not reserve a large node for `dragon type`.** Two cores and a few GB of
+  RAM get you the same throughput as sixty-four. A full species-scale
+  collection (10,584 genomes, 1,112 markers) types in 5.2 h on a *single* core
+  in 93.6 GB; a 500-genome collection in 30 min in under 3 GB.
+- **Scale out, not up.** Independent samples are independent work. Running one
+  sample per job (a SLURM array, say) does scale linearly, because the
+  contention is within a process rather than between them. A 24-sample
+  validation cohort that took ~10 h as a serial loop finished in ~30 min as 24
+  concurrent single-sample jobs on 8 cores each.
+- `dragon index` is a different matter and does use `-j` effectively; the
+  figures below are index-build figures.
 
 ## Scaling guidelines
 

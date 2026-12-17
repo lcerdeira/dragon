@@ -102,3 +102,62 @@ That reads-mode typing is equivalent to assembly typing. It is not, for
 anything larger than a single unitig. Lineage from reads is sound and
 measurable; resistance from reads is not, and the manuscript must say so
 plainly rather than omitting the comparison.
+
+---
+
+# Resolution (17 December 2026)
+
+Option 1 was implemented. Reads now reproduce the same sample's assembly drug
+calls for **24 of 24** paired CRyPTIC samples, with identical pooled VME
+(42.9%), ME (0.5%) and extra calls per sample, and the same lineage for 21 of
+24 — the three differences being a parent lineage where the assembly resolved a
+sublineage, not a wrong call. The paragraph above about what must not be
+claimed is therefore superseded, and is kept because the reasoning that led
+here is worth preserving.
+
+Getting there took three corrections, not one. Each is recorded because two of
+them were mistakes of mine made while fixing the first.
+
+**1. The chimera** — the problem this document diagnosed. The reference for a
+read-derived index is now assembled from the unitigs the query's seeds hit,
+each placed at the query-space position its seed implies (`q - o`), using no
+stored path. `direct_align::unitig_local_reference`.
+
+**2. The seed cap, and the wrong way to fix it.** Coverage was capped by
+`(query_len/16).max(64)` seeds per genome, filled in query order, so a full
+bucket kept a PREFIX of the gene: *katG* saw 833 of 2,223 bp of a gene the
+graph held whole. Removing the cap worked and was wrong — with no bound, one
+sample spent over an hour in a single typing run, because each marker then
+placed thousands of unitigs. The budget is now spent *evenly*: containment
+already samples at most `TARGET_SAMPLES` query positions, so each gets a fixed
+seed allowance and the bucket is sized to match, which means it cannot fill
+early. Within a position the allowance goes to the most specific seeds first
+(smallest `sa_count`).
+
+**3. First-write-wins on contested positions, also mine.** Several unitigs
+routinely cover one position — 153% of query length on a short barcode marker —
+and taking the first writer made the base depend on unitig *numbering*, a coin
+flip on a barcode SNP. The signature was diagnostic: resistance right, lineage
+wrong on every sample, because long genes have sparse coverage and few
+collisions. Positions are now decided by a vote weighted by exactly-matched
+query bases per unitig, and ties stay `N`.
+
+## Two things that make this safe rather than merely working
+
+**A gap cannot invent resistance.** Uncovered and tied positions are held as
+`N`; an `N` codon translates to an undetermined residue; an undetermined
+residue matches no catalogue rule. Verified in `typing/genetic_code.rs` before
+relying on it, because this is the one direction of error that harms a patient.
+
+**The route exists on both alignment paths.** Typing sets `align_once: true`, so
+the first version of this fix — present only on the default path — worked in
+`dragon search` and never touched `dragon type`. A fix that appears to work in
+the wrong place is worse than no fix.
+
+## What is still open
+
+Read input needs lower floors than assembly input (`--min-identity 0.60
+--min-query-coverage 0.40`), because identity on a read graph tracks unitig
+coverage: a marker with evidence over 70% of its length scores ~0.70. The
+defaults remain tuned for assemblies. Whether the floors should instead default
+from `--input-mode`, as `--min-abundance` already does, is not yet decided.
