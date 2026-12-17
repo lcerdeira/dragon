@@ -1730,11 +1730,16 @@ pub fn unitig_local_reference(
         return None;
     }
 
-    // Each seed implies where its whole unitig sits in query space. Collect one
-    // placement per unitig; a unitig hit by several seeds should agree with
-    // itself, and where it does not (a repeat) the first placement wins, which
-    // keeps the layout deterministic.
-    let mut placed: HashMap<u32, (i64, bool)> = HashMap::new();
+    // Each seed implies where its whole unitig sits in query space, and how
+    // strongly the query supports it. The support is the number of query bases
+    // that matched exactly: a unitig anchored by long exact matches is far more
+    // likely to be the one the query came from than one sharing a single k-mer.
+    struct Placement {
+        start: i64,
+        is_reverse: bool,
+        support: u32,
+    }
+    let mut placed: HashMap<u32, Placement> = HashMap::new();
     for s in seeds {
         let ulen = match unitigs.unitigs.get(s.unitig_id as usize) {
             Some(u) => u.sequence.len as i64,
@@ -1748,47 +1753,80 @@ pub fn unitig_local_reference(
         } else {
             s.query_pos as i64 - s.offset as i64
         };
-        placed.entry(s.unitig_id).or_insert((start, s.is_reverse));
+        placed
+            .entry(s.unitig_id)
+            .and_modify(|p| p.support = p.support.saturating_add(s.match_len as u32))
+            .or_insert(Placement {
+                start,
+                is_reverse: s.is_reverse,
+                support: s.match_len as u32,
+            });
     }
     if placed.is_empty() {
         return None;
     }
 
     let pad = pad as i64;
-    let span = query_len as i64 + 2 * pad;
-    let mut reference = vec![b'N'; span as usize];
-    let mut covered = 0usize;
+    let span = (query_len as i64 + 2 * pad) as usize;
 
-    // Deterministic order so the same inputs always yield the same reference —
-    // the align-once grouping keys on these bytes.
-    let mut ids: Vec<u32> = placed.keys().copied().collect();
-    ids.sort_unstable();
-
-    for uid in ids {
-        let (start, is_rev) = placed[&uid];
-        let seq = unitigs.get_sequence(uid);
-        let seq = if is_rev { revcomp(&seq) } else { seq };
+    // Positions are decided by a weighted vote, not by whichever unitig was
+    // written first.
+    //
+    // Several unitigs routinely cover the same position -- measured at 153% of
+    // query length on a lineage barcode marker, where the query is short enough
+    // that repeats and near-paralogues all place themselves across it. Letting
+    // the first writer win made that position depend on unitig numbering, which
+    // on a barcode SNP is a coin flip: it called resistance correctly (long
+    // genes, few collisions) while getting the lineage wrong on every sample.
+    //
+    // A tie is left as N rather than broken arbitrarily. An N-containing codon
+    // translates to X, which matches no catalogue rule, so genuine ambiguity
+    // becomes an honest no-call instead of a guess.
+    let mut votes: Vec<[u32; 4]> = vec![[0; 4]; span];
+    for (uid, p) in placed.iter() {
+        let seq = unitigs.get_sequence(*uid);
+        let seq = if p.is_reverse { revcomp(&seq) } else { seq };
         for (i, &b) in seq.iter().enumerate() {
-            let pos = start + pad + i as i64;
-            if pos < 0 || pos >= span {
+            let pos = p.start + pad + i as i64;
+            if pos < 0 || pos >= span as i64 {
                 continue;
             }
-            let slot = &mut reference[pos as usize];
-            if *slot == b'N' {
-                *slot = b;
-                covered += 1;
+            if let Some(bi) = base_index(b) {
+                votes[pos as usize][bi] = votes[pos as usize][bi].saturating_add(p.support);
             }
-            // Where two unitigs overlap they share (k-1) bases and agree. If
-            // they disagree the first write stands: overwriting would make the
-            // result depend on iteration order, and the mismatch is real
-            // information the aligner should see.
         }
+    }
+
+    let mut reference = vec![b'N'; span];
+    let mut covered = 0usize;
+    for (pos, v) in votes.iter().enumerate() {
+        let best = v.iter().copied().max().unwrap_or(0);
+        if best == 0 {
+            continue; // no unitig covers this position
+        }
+        if v.iter().filter(|&&c| c == best).count() > 1 {
+            continue; // genuinely ambiguous -- leave it as a no-call
+        }
+        let bi = v.iter().position(|&c| c == best).unwrap();
+        reference[pos] = b"ACGT"[bi];
+        covered += 1;
     }
 
     if covered == 0 {
         return None;
     }
     Some((reference, covered))
+}
+
+/// Index of a base in the ACGT vote table; `None` for anything else.
+fn base_index(b: u8) -> Option<usize> {
+    match b {
+        b'A' | b'a' => Some(0),
+        b'C' | b'c' => Some(1),
+        b'G' | b'g' => Some(2),
+        b'T' | b't' => Some(3),
+        _ => None,
+    }
 }
 
 /// Build the WFA preparation for a read-derived index: one layout from all of
@@ -1920,6 +1958,38 @@ mod unitig_reference_tests {
             "CCCCTTTT",
             "a reverse-strand hit must place RC(unitig)"
         );
+    }
+
+    /// The regression that lineage calling exposed. Two unitigs disagree at one
+    /// position; the better-supported one must win, regardless of unitig id.
+    #[test]
+    fn a_contested_position_goes_to_the_better_supported_unitig() {
+        //            pos 2 differs:  A vs G
+        let us = unitig_set(&["TTGTT", "TTATT"]);
+        // unitig 0 (G) is anchored by 3 matched bases, unitig 1 (A) by 30.
+        let weak = seed(0, 0, 0, 3, false);
+        let strong = seed(1, 0, 0, 30, false);
+        let (r, _) = unitig_local_reference(5, &[&weak, &strong], &us, 0).expect("a reference");
+        assert_eq!(
+            String::from_utf8_lossy(&r), "TTATT",
+            "the position must follow the evidence, not the lower unitig id"
+        );
+        // And the reverse argument order must not change the answer.
+        let (r2, _) = unitig_local_reference(5, &[&strong, &weak], &us, 0).expect("a reference");
+        assert_eq!(r, r2, "the vote must not depend on seed order");
+    }
+
+    /// Equal support is genuine ambiguity, and is reported as such. An N codon
+    /// translates to X, which matches no catalogue rule, so this is a no-call
+    /// rather than a guess.
+    #[test]
+    fn an_evenly_contested_position_stays_a_no_call() {
+        let us = unitig_set(&["TTGTT", "TTATT"]);
+        let a = seed(0, 0, 0, 10, false);
+        let b = seed(1, 0, 0, 10, false);
+        let (r, covered) = unitig_local_reference(5, &[&a, &b], &us, 0).expect("a reference");
+        assert_eq!(String::from_utf8_lossy(&r), "TTNTT", "a tie is a no-call");
+        assert_eq!(covered, 4, "the contested position is not counted as evidence");
     }
 
     #[test]

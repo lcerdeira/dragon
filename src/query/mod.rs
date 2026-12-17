@@ -334,6 +334,11 @@ pub fn search(
         &color_index,
     ).ok();
     let metadata = crate::index::metadata::load_metadata(&config.index_dir)?;
+    // An index built from reads has no genome for its stored paths to
+    // reconstruct, which changes both how many seeds are worth keeping and how
+    // the alignment reference is built. See
+    // `InputMode::path_reconstructs_a_genome`.
+    let reads_derived = !metadata.input_mode.path_reconstructs_a_genome();
 
     // Reconstruct UnitigSet from FM-index text + cumulative lengths
     let unitig_lengths: Vec<u64> = fm_index.cumulative_lengths.lengths().to_vec();
@@ -455,6 +460,7 @@ pub fn search(
                 cache_for_k,
                 config.cross_species,
                 config.candidate_target,
+                reads_derived,
             );
 
             if !hits.is_empty() {
@@ -479,6 +485,7 @@ pub fn search(
                         None, // cache built for primary_k; smaller k needs live lookups
                         config.cross_species,
                         config.candidate_target,
+                        reads_derived,
                     );
                     if !h.is_empty() {
                         best = h;
@@ -503,7 +510,7 @@ pub fn search(
             // is the input file in read order. The aligner must then build its
             // reference from the unitigs the seeds hit rather than from that
             // path. Assemblies keep the existing route.
-            !metadata.input_mode.path_reconstructs_a_genome(),
+            reads_derived,
         );
 
         // Stage 5: post-alignment filters

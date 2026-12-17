@@ -125,6 +125,9 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     // large value (or the collection size) when every carrier must be
     // considered — see the note at the cap itself.
     candidate_target: Option<u64>,
+    // True when the index was built from reads. The per-genome seed cap below
+    // then has to be lifted — see the note at the cap.
+    reads_derived: bool,
 ) -> Vec<ContainmentHit> {
     if query.len() < kmer_size {
         return Vec::new();
@@ -522,7 +525,28 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     // window missed the rest of the gene (and, for genes split across a contig
     // boundary, anchored on the wrong fragment). Scale ~1 seed per 16 bp of
     // query so seeds span the full gene, with a 64 floor for short queries.
-    let max_seeds_per_genome: usize = (query.len() / 16).max(64);
+    //
+    // On a READ-derived index this cap becomes a cap on how much of the gene
+    // can be seen at all, so it is lifted. The difference is what a seed buys
+    // in each case. Against assemblies a seed is an anchor: the window spans
+    // min..max over the anchors, so a sparse set still covers the whole gene.
+    // Against reads the reference is assembled by placing each seed's unitig
+    // (`direct_align::unitig_local_reference`), so coverage is bounded by the
+    // distinct unitigs the kept seeds touch. `kmer_hits` is ordered by query
+    // position, so a full bucket drops every later seed and the layout gets a
+    // PREFIX of the gene. Measured on CRyPTIC reads: katG kept 138 seeds that
+    // between them covered 833 of 2,223 bp (37.5%) and produced no alignment,
+    // while containment reported every query k-mer present — the graph had the
+    // whole gene and the cap hid two thirds of it.
+    //
+    // Lifting it is cheap precisely where it matters: a reads index holds one
+    // genome, so the per-genome bound it enforces across a large corpus is
+    // bounding nothing.
+    let max_seeds_per_genome: usize = if reads_derived {
+        usize::MAX
+    } else {
+        (query.len() / 16).max(64)
+    };
     let mut genome_shared: HashMap<u32, usize> = HashMap::new();
     let mut genome_info: HashMap<u32, f64> = HashMap::new();
     let mut genome_seeds: HashMap<u32, Vec<SeedHit>> = HashMap::new();

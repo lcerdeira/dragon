@@ -143,6 +143,8 @@ pub fn align_query(
         false, // within-species; cross-species k-tuning is a `search()` concern
         None,  // default candidate cap: the Zarr path is not a typing run, where
                // every carrier of a marker has to be considered
+        // a Zarr store is exported from an assembly-built index
+        false,
     );
     if hits.is_empty() {
         return Ok(Vec::new());
