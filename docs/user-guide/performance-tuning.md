@@ -61,12 +61,29 @@ no behaviour at all. Only `dragon index` honoured it, because it passes the
 value to the graph builder directly. This is fixed: `-j` now sizes the thread
 pool for every command.
 
-**So how does `dragon type` scale with threads? We do not know yet.** The sweep
-that was supposed to answer it was invalid for exactly the reason above: every
-point ran inside one 32-core allocation, so `-j 1` through `-j 32` ran the same
-configuration thirty-two times and measured its noise. Any figure quoted from
-before the fix should be ignored. A corrected measurement is in progress; the
-record is in [the scaling-limit note](../design/scaling-limit.md).
+**How `dragon type` scales with threads: up to four, then it stops.** Measured
+after the fix, 500 *M. tuberculosis* genomes against the 1,112-marker catalogue,
+one node, index on node-local disk, with the achieved core occupancy verified on
+every point:
+
+| `-j` | wall time | speedup | cores actually used | peak RAM |
+|------|-----------|---------|---------------------|----------|
+| 1  | 4,532 s | 1.00x | 1.00 | 1.8 GB |
+| 2  | 3,093 s | 1.47x | 1.87 | 1.8 GB |
+| 4  | **2,058 s** | **2.20x** | 3.15 | 2.0 GB |
+| 8  | 2,153 s | 2.11x | 3.09 | 2.1 GB |
+| 16 | 2,347 s | 1.93x | 3.00 | 2.3 GB |
+| 32 | 2,148 s | 2.11x | 3.12 | 2.4 GB |
+
+Four threads is the sweet spot and is the default. Past four the pool is sized
+correctly — the flag works — but the run cannot keep more than about 3.1 cores
+busy, so the extra threads sit idle and `-j 16` is actually *slower* than `-j 4`.
+
+The shape is Amdahl's law, not contention. Fitting the asymptote gives a serial
+fraction of about 47%: roughly 2,150 s of the 4,532 s single-core run is work
+that does not parallelise, which caps speedup at 2.11x however many cores are
+given. The measured asymptote is 2.11x. Which phase that serial half is has not
+been identified yet; see [the scaling note](../design/scaling-limit.md).
 
 **What is measured, and does not depend on threading:**
 

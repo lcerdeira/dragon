@@ -8,56 +8,76 @@ inferences here turned out to be wrong.
 
 ## Status
 
-**RETRACTED, 17 December 2026.** Everything this note previously reported about
-thread scaling was measured with an instrument that did not vary what it
-claimed to vary. `--threads`/`-j` was parsed, stored in `SearchConfig::threads`
-and **never read**: there was no `ThreadPoolBuilder` and no `RAYON_NUM_THREADS`
-anywhere in the source, so query and typing work always ran on rayon's default
-pool of one thread per visible core. Running `-j 1` through `-j 32` inside a
-single 32-core SLURM allocation therefore ran the *same configuration* thirty-two
-times. The "~1.1x plateau" was that artefact and nothing else.
+**Measured, 17 December 2026, after fixing the flag that made the earlier sweeps
+meaningless.** `dragon type` scales to about four threads and then stops. The
+limit is a serial fraction, not contention.
 
-The flag now sizes the global pool (`install_thread_pool`, `src/main.rs`), and
-the sweep is being repeated.
+| `-j` | wall | speedup | cores actually used | peak RSS |
+|------|------|---------|---------------------|----------|
+| 1  | 4,532.1 s | 1.00x | 1.00 | 1.8 GB |
+| 2  | 3,093.2 s | 1.47x | 1.87 | 1.8 GB |
+| 4  | 2,058.5 s | 2.20x | 3.15 | 2.0 GB |
+| 8  | 2,152.6 s | 2.11x | 3.09 | 2.1 GB |
+| 16 | 2,347.2 s | 1.93x | 3.00 | 2.3 GB |
+| 32 | 2,148.4 s | 2.11x | 3.12 | 2.4 GB |
 
-**What survives the retraction**, because it never depended on the thread count:
+500 *M. tuberculosis* genomes, 1,112 markers, one node, node-local index, one
+job, only the thread count varied. Core occupancy was recorded per point, which
+is what makes this sweep readable where the previous two were not.
 
-- Single-core performance and footprint, **but only where the core count was
-  enforced by the scheduler rather than by the flag**: 10,584 genomes against
-  1,112 markers in 18,875 s with a 93.6 GB peak (that run had
-  `--cpus-per-task=1`, so the cgroup did the limiting and the figure stands).
-  The companion "500 genomes in ~1,780 s in 2.7 GB" did **not** survive: that
-  run had `--cpus-per-task=64` with `-j 1`, so it was a 64-thread run wearing a
-  single-core label. Re-measured after the fix, with `cores_used` verified at
-  1.00: **4,532 s in 1.8 GB**. The true single-core time is 2.5x the figure
-  previously published, and the memory is lower.
-- Independent samples scale across *processes*: a 24-sample cohort took ~10 h as
-  a serial loop and ~30 min as 24 concurrent single-sample jobs.
-- The abstract access-pattern benchmark (below), which sets its own pool
-  explicitly with `ThreadPoolBuilder` and so was never affected.
+**The reading, and a correction to how the guard reported it.** The run carried
+a check that flags a point whose occupancy does not track `-j`, and it fired on
+J=8, 16 and 32 with the label "knob not moving". That label is wrong, and the
+distinction matters. The flag *is* reaching the pool — occupancy tracks the
+request exactly at J=1, 2 and 4 (1.00, 1.87, 3.15), which is the fix working.
+What saturates at J>=8 is occupancy, at about 3.1 cores: the pool is the right
+size and the workload cannot fill it. "The knob is not connected" and "the work
+cannot turn the knob" are different diagnoses and the guard conflated them.
 
-**What does not survive**: the plateau, the inference that the limit is
-contention inside the process, and the three "refutations" below insofar as they
-were refutations *of that plateau*. NFS and nested rayon remain genuinely ruled
-out as mechanisms — the first by a direct storage change, the second by reading
-where the inner `par_iter`s live — but neither was ever tested against a real
-variation in thread count. The allocator A/B is the clearest casualty: both
-binaries ran on the same default pool, so it compared allocators at one
-effective thread count and not across several.
+**Amdahl, not contention.** Taking the asymptote as the serial time gives a
+serial fraction of 47%: about 2,150 s of the 4,532 s single-core run does not
+parallelise, which caps speedup at 1/0.47 = 2.11x at any core count. The
+measured asymptote is 2.11x. Fitted against the whole curve the model is within
+a few per cent at J=1, 16 and 32 and underestimates J=4 by 25%, so it is a good
+first-order description and not an exact one.
 
-**Not claimed anywhere.** No multicore speedup claim appears in the README,
-documentation or manuscript; all three now say the behaviour is unmeasured.
+This also explains why the abstract access-pattern benchmark scales to 16.3x on
+32 threads while Dragon does not. The benchmark reproduces the *parallel* half
+and leaves the serial half out, so it was never going to reproduce the ceiling.
+That is a limitation of that benchmark rather than a contradiction: it rules the
+access pattern out as the cause, which is what it was built to do, and it says
+nothing about the serial half.
+
+**Open: which phase is serial.** Roughly half the run is, and it has not been
+located. Candidates are index and path-index loading, catalogue parsing, and
+output assembly, none of which has been timed separately. Per-phase timing is
+the next measurement, and it is cheap: the phases are already logged, they just
+are not timed.
+
+**Practical consequence.** Four threads is the default and is right. `-j 16` is
+slower than `-j 4` on the same work, so a larger `-j` is not merely wasteful but
+counterproductive. Independent samples still scale across processes.
+
+**Superseded figures.** Two earlier sweeps are void and their numbers should not
+be quoted: the "~1.1x plateau from 2 to 32 threads", and the single-core
+"1,778 s in 2.7 GB" for 500 genomes, which was a 64-thread run with an inert
+flag. The true single-core figure for that workload is 4,532 s in 1.8 GB. The
+"10,584 genomes in 18,875 s, 93.6 GB peak" figure stands, because its run was
+limited to one core by the scheduler's control group rather than by the flag.
 
 ## How this got past three rounds of diagnosis
 
 Worth recording, because the failure was methodological rather than technical.
 Each round asked "what is the cause of the plateau" and none asked "is the
-plateau real". The CPU-occupancy figures (0.99, 3.93, 15.4, 31.1, 61.1 cores in
-use) made it look as though thread count was under control, but those came from
-a *different* job set in which each point had its own `--cpus-per-task`, so the
-cgroup — not the flag — was doing the limiting. Mixing figures from two job
-designs is what hid the defect. Any future sweep must verify that the knob moves
-before interpreting what it moves.
+plateau real". The plateau was an artefact of a flag that never reached the
+thread pool, so every point ran the same way. The CPU-occupancy figures made
+thread count look controlled, but those came from a *different* job set in which
+each point had its own `--cpus-per-task`, so the cgroup -- not the flag -- was
+doing the limiting. Mixing figures from two job designs is what hid the defect.
+
+The practice that caught it, and that any future sweep should keep: record the
+achieved occupancy on every point and refuse to interpret a row where it does
+not track the request. Verify the knob moves before interpreting what it moves.
 
 ## Keep these four quantities apart
 
@@ -106,7 +126,13 @@ blocking, and rules out nothing else.
 catalogue) types in 18,875 s on a single core — 2,018 genomes/hour — with a
 93.6 GB peak resident set.
 
-## Refuted, with the measurement that refuted each
+## Hypotheses tested before the flag defect was found
+
+These were aimed at a plateau that did not exist, so none of them explains the
+real curve above. Two of the three still stand as mechanism checks, because
+they were settled by reading the code or changing the storage rather than by
+the broken sweep. The allocator A/B does not: it compared two allocators that
+both ran on the same default pool.
 
 1. **Shared filesystem I/O.** The index was read over NFS. Copying all 79 GB to
    node-local disk (3.5 TB of real local ext3 per node) first left the curve

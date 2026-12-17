@@ -212,10 +212,12 @@ the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for
 
 **Runs on one core.** Typing that full CRyPTIC collection against the
 1,112-marker catalogue takes 5.2 h on a *single* core (93.6 GB peak); 500
-genomes of the same collection take 75 min on one core in **1.8 GB**. How it behaves across thread counts is
-[not yet measured](docs/design/scaling-limit.md) — an earlier sweep was invalid
-because `-j` never reached the query thread pool. Independent samples do scale
-across processes, so one sample per job is the way to parallelise today.
+genomes of the same collection take 75 min on one core in **1.8 GB**. Threads help up to four and no further:
+`-j 4` cuts that 500-genome run to 2,058 s (2.20x), while `-j 16` is *slower*
+than `-j 4` — about half the run does not parallelise
+([measured](docs/design/scaling-limit.md)). Four is the default. Independent
+samples scale across processes, so one sample per job remains the way to use a
+big machine.
 
 ## Cloud-native access (Zarr over S3)
 
