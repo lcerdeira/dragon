@@ -41,6 +41,24 @@ impl InputMode {
         matches!(self, InputMode::Assembly)
     }
 
+    /// Whether this index's stored genome paths reconstruct an actual genome.
+    ///
+    /// Dragon stores ONE PATH PER INPUT FILE, walked in input order. For an
+    /// assembly that walk reconstructs the genome, because the contigs are the
+    /// genome in order. For reads it is a concatenation of thousands of
+    /// independent read-paths in read order, so extracting a window from it
+    /// yields a chimera — measured at coverage 1.000 and 58% identity on real
+    /// CRyPTIC reads. The aligner uses this to decide whether it may build a
+    /// reference from the path or must assemble one from the unitigs the seeds
+    /// hit (`query::direct_align::unitig_local_reference`).
+    ///
+    /// Kept separate from [`Self::absence_is_evidence`] even though the two
+    /// currently agree: they answer different questions, and coupling them
+    /// would silently break if a mode were added where only one holds.
+    pub fn path_reconstructs_a_genome(self) -> bool {
+        matches!(self, InputMode::Assembly)
+    }
+
     /// Default minimum k-mer multiplicity (GGCAT `-s`) for this input kind.
     ///
     /// Assemblies carry no read errors, so every k-mer is real (1). Amplicons

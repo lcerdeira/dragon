@@ -70,10 +70,17 @@ pub fn direct_align_candidates(
     max_candidates: usize,
     align_once: bool,
     typing: Option<&crate::typing::TypingContext>,
+    // True when the index was NOT built from assemblies. The genome path is
+    // then a walk over the input file's contents in file order, which for
+    // reads is a concatenation of read-paths and not a genome — so the
+    // reference must be assembled from the unitigs the seeds hit instead.
+    // See `unitig_local_reference`.
+    path_is_not_a_genome: bool,
 ) -> Vec<PafRecord> {
     if align_once {
         return direct_align_once(
             query, query_name, candidates, path_index, unitigs, max_candidates, typing,
+            path_is_not_a_genome,
         );
     }
 
@@ -130,6 +137,19 @@ pub fn direct_align_candidates(
         let wanted: HashSet<u32> = hit.seeds.iter().map(|s| s.unitig_id).collect();
         let unitig_step: HashMap<u32, PathStep> =
             path_index.find_unitig_steps(hit.genome_id, &wanted);
+
+        if path_is_not_a_genome {
+            let seeds: Vec<&crate::index::fm::SeedHit> = hit.seeds.iter().collect();
+            if let Some(prep) = reads_prep(query, &seeds, unitigs) {
+                if let Some(alignment) = wfa_run(&prep) {
+                    records.push(wfa_project(
+                        &alignment, &prep, query, query_name, hit, &genome_name,
+                        genome_len, candidates, false,
+                    ));
+                }
+            }
+            continue;
+        }
 
         let (fwd_seeds, rev_seeds) = partition_seeds(&hit.seeds, &unitig_step);
 
@@ -855,6 +875,7 @@ fn align_with_seeds(
         return None;
     }
 
+
     let win = compute_window(query, seeds, unitig_step, unitigs, is_reverse, genome_len)?;
 
     // ── Graph-aware alignment (v4 PathIndex only) ────────────────────────────
@@ -980,6 +1001,7 @@ fn direct_align_once(
     unitigs: &UnitigSet,
     max_candidates: usize,
     typing: Option<&crate::typing::TypingContext>,
+    path_is_not_a_genome: bool,
 ) -> Vec<PafRecord> {
     let to_process = candidates.len().min(max_candidates);
     log::info!(
@@ -1031,6 +1053,23 @@ fn direct_align_once(
                 mapq: estimate_mapq(hit, candidates),
                 tags: containment_tags(hit, query.len()),
             });
+            continue;
+        }
+
+        // Typing rides this path, so the reads route has to exist here too —
+        // not only on the default one. An index built from reads has no genome
+        // to walk, so the reference comes from the unitig layout.
+        if path_is_not_a_genome {
+            let seeds: Vec<&crate::index::fm::SeedHit> = hit.seeds.iter().collect();
+            if let Some(prep) = reads_prep(query, &seeds, unitigs) {
+                tasks.push(PrepTask {
+                    prep,
+                    hit,
+                    genome_name: genome_name.clone(),
+                    genome_len,
+                    is_reverse: false,
+                });
+            }
             continue;
         }
 
@@ -1648,5 +1687,244 @@ mod tests {
         assert_eq!(reverse_complement(b"ACGT"), b"ACGT");
         assert_eq!(reverse_complement(b"AAAA"), b"TTTT");
         assert_eq!(reverse_complement(b"AGCN"), b"NGCT");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query-guided reference assembly from unitigs
+// ---------------------------------------------------------------------------
+
+/// Build a local reference for `query` by laying out the unitigs its seeds hit,
+/// in the coordinate frame of the query itself.
+///
+/// This exists because reconstructing a reference by walking a GENOME PATH is
+/// only meaningful when the input had a genome. Dragon stores one path per
+/// input file: for an assembly that path reconstructs the genome, but for a
+/// FASTQ it is a concatenation of thousands of read-paths in *read order*, so
+/// the extracted window is a chimera of unrelated fragments. Measured on real
+/// CRyPTIC reads, katG spanned the query at coverage 1.000 and only 58%
+/// identity, and cleaning the graph did not help: raising `--min-abundance`
+/// lifted unitig N50 from 49 bp to 5,169 bp and moved identity by nothing
+/// (`docs/design/reads-mode-architecture.md`).
+///
+/// The seeds already carry the answer. A seed says "query position q matches
+/// unitig u at offset o", which places the whole of unitig u at query-space
+/// position `q - o`. Laying every hit unitig at its implied position
+/// reconstructs the region the query actually came from, using no path at all.
+///
+/// That makes it correct for both kinds of input rather than a reads-only
+/// special case: on an assembly the seeds visit unitigs in genome order and the
+/// layout agrees with the genome; on reads they visit them in the order the
+/// query implies, which is the biologically right one.
+///
+/// Positions no unitig covers are left as `b'N'`. That is deliberate — it says
+/// "no evidence here" and costs a mismatch, rather than silently splicing in
+/// whatever sequence happened to be adjacent in the file.
+pub fn unitig_local_reference(
+    query_len: usize,
+    seeds: &[&crate::index::fm::SeedHit],
+    unitigs: &UnitigSet,
+    pad: usize,
+) -> Option<(Vec<u8>, usize)> {
+    if seeds.is_empty() || query_len == 0 {
+        return None;
+    }
+
+    // Each seed implies where its whole unitig sits in query space. Collect one
+    // placement per unitig; a unitig hit by several seeds should agree with
+    // itself, and where it does not (a repeat) the first placement wins, which
+    // keeps the layout deterministic.
+    let mut placed: HashMap<u32, (i64, bool)> = HashMap::new();
+    for s in seeds {
+        let ulen = match unitigs.unitigs.get(s.unitig_id as usize) {
+            Some(u) => u.sequence.len as i64,
+            None => continue,
+        };
+        // Forward: query q aligns to unitig offset o, so the unitig starts at
+        // q - o. Reverse: the query matches the reverse complement, where the
+        // same seed sits at RC offset (ulen - o - match_len).
+        let start = if s.is_reverse {
+            s.query_pos as i64 - (ulen - s.offset as i64 - s.match_len as i64)
+        } else {
+            s.query_pos as i64 - s.offset as i64
+        };
+        placed.entry(s.unitig_id).or_insert((start, s.is_reverse));
+    }
+    if placed.is_empty() {
+        return None;
+    }
+
+    let pad = pad as i64;
+    let span = query_len as i64 + 2 * pad;
+    let mut reference = vec![b'N'; span as usize];
+    let mut covered = 0usize;
+
+    // Deterministic order so the same inputs always yield the same reference —
+    // the align-once grouping keys on these bytes.
+    let mut ids: Vec<u32> = placed.keys().copied().collect();
+    ids.sort_unstable();
+
+    for uid in ids {
+        let (start, is_rev) = placed[&uid];
+        let seq = unitigs.get_sequence(uid);
+        let seq = if is_rev { revcomp(&seq) } else { seq };
+        for (i, &b) in seq.iter().enumerate() {
+            let pos = start + pad + i as i64;
+            if pos < 0 || pos >= span {
+                continue;
+            }
+            let slot = &mut reference[pos as usize];
+            if *slot == b'N' {
+                *slot = b;
+                covered += 1;
+            }
+            // Where two unitigs overlap they share (k-1) bases and agree. If
+            // they disagree the first write stands: overwriting would make the
+            // result depend on iteration order, and the mismatch is real
+            // information the aligner should see.
+        }
+    }
+
+    if covered == 0 {
+        return None;
+    }
+    Some((reference, covered))
+}
+
+/// Build the WFA preparation for a read-derived index: one layout from all of
+/// the candidate's seeds, with no strand partitioning.
+///
+/// `partition_seeds` splits seeds by *effective* strand, which it derives from
+/// the genome path's orientation for each unitig (`PathStep::is_reverse`). On a
+/// read-derived index that path is a walk over the FASTQ, so its orientations
+/// carry no genomic meaning and the partition is noise. The layout does not
+/// need it: it places each unitig in whichever orientation the seed found it,
+/// so a query matching some unitigs forward and others reverse — routine, since
+/// the graph stores unitigs canonically — is assembled correctly from one pass.
+fn reads_prep(
+    query: &[u8],
+    seeds: &[&crate::index::fm::SeedHit],
+    unitigs: &UnitigSet,
+) -> Option<AlignPrep> {
+    let (reference, covered) = unitig_local_reference(query.len(), seeds, unitigs, UNITIG_REF_PAD)?;
+    log::debug!(
+        "[unitig_ref] {} bp layout, {} bases with unitig evidence ({:.1}% of query)",
+        reference.len(), covered, 100.0 * covered as f64 / query.len() as f64,
+    );
+    Some(AlignPrep {
+        query_oriented: query.to_vec(),
+        t: reference,
+        extract_window_start: 0,
+    })
+}
+
+/// Padding on each side of the query-space layout, so an alignment that runs
+/// slightly past the query's own span still has reference to land on.
+pub const UNITIG_REF_PAD: usize = 32;
+
+/// Reverse complement, preserving anything that is not ACGT as `N`.
+fn revcomp(s: &[u8]) -> Vec<u8> {
+    s.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' | b'a' => b'T',
+            b'T' | b't' => b'A',
+            b'C' | b'c' => b'G',
+            b'G' | b'g' => b'C',
+            _ => b'N',
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod unitig_reference_tests {
+    use super::*;
+    use crate::index::fm::SeedHit;
+    use crate::index::unitig::UnitigSet;
+
+    fn seed(unitig_id: u32, offset: u32, query_pos: usize, match_len: usize,
+            is_reverse: bool) -> SeedHit {
+        SeedHit { unitig_id, offset, query_pos, match_len, is_reverse, sa_count: 1 }
+    }
+
+    /// Build a UnitigSet from literal sequences, the way the index would.
+    fn unitig_set(seqs: &[&str]) -> UnitigSet {
+        let joined: Vec<Vec<u8>> = seqs.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let lengths: Vec<u64> = joined.iter().map(|s| s.len() as u64).collect();
+        let mut text = Vec::new();
+        for s in &joined {
+            text.extend_from_slice(s);
+            text.push(b'$');
+        }
+        UnitigSet::from_fm_text(&text, &lengths)
+    }
+
+    #[test]
+    fn single_unitig_is_laid_out_at_its_implied_query_position() {
+        // A seed says query position 10 matches unitig offset 3, so the unitig
+        // begins 7 bases before the query starts.
+        let us = unitig_set(&["ACGTACGTACGTACGTACGT"]);
+        let s = seed(0, 3, 10, 8, false);
+        let (r, covered) = unitig_local_reference(40, &[&s], &us, 5).expect("a reference");
+        assert_eq!(r.len(), 50, "query 40 + 2x5 padding");
+        assert!(covered > 0);
+        // query pos 10 -> buffer index 10 + pad; the unitig's offset-3 base
+        // must land there.
+        assert_eq!(r[10 + 5], b'T', "unitig offset 3 should sit at query 10");
+    }
+
+    /// The case the genome path gets wrong. Two unitigs whose order in the
+    /// INPUT FILE is the reverse of the order the query implies: a read-order
+    /// walk would splice them backwards, while a query-guided layout puts them
+    /// where the query says they go.
+    #[test]
+    fn unitigs_are_ordered_by_the_query_not_by_their_index() {
+        let us = unitig_set(&["GGGGGGGGGG", "AAAAAAAAAA"]);
+        // unitig 1 (A-run) matches the START of the query, unitig 0 (G-run) the end.
+        let s_a = seed(1, 0, 0, 10, false);
+        let s_g = seed(0, 0, 10, 10, false);
+        let (r, _) = unitig_local_reference(20, &[&s_a, &s_g], &us, 0).expect("a reference");
+        assert_eq!(
+            String::from_utf8_lossy(&r),
+            "AAAAAAAAAAGGGGGGGGGG",
+            "layout must follow the query, not the unitig numbering"
+        );
+    }
+
+    /// Uncovered stretches stay N rather than being filled with whatever was
+    /// adjacent. The aligner should pay a mismatch for absent evidence, not be
+    /// handed a plausible-looking splice.
+    #[test]
+    fn gaps_between_unitigs_are_marked_as_absent_evidence() {
+        let us = unitig_set(&["AAAAA", "GGGGG"]);
+        let s_a = seed(0, 0, 0, 5, false);
+        let s_g = seed(1, 0, 15, 5, false);
+        let (r, covered) = unitig_local_reference(20, &[&s_a, &s_g], &us, 0).expect("a reference");
+        assert_eq!(covered, 10, "only the two 5 bp unitigs are evidence");
+        assert_eq!(&r[0..5], b"AAAAA");
+        assert_eq!(&r[5..15], b"NNNNNNNNNN", "no evidence between them");
+        assert_eq!(&r[15..20], b"GGGGG");
+    }
+
+    /// A seed found on the reverse strand places the reverse complement of its
+    /// unitig, not the unitig as stored.
+    #[test]
+    fn a_reverse_seed_places_the_reverse_complement() {
+        // Asymmetric on purpose: a palindrome would pass whether or not the
+        // reverse complement was actually taken.
+        let us = unitig_set(&["AAAAGGGG"]);
+        let s = seed(0, 0, 0, 8, true);
+        let (r, _) = unitig_local_reference(8, &[&s], &us, 0).expect("a reference");
+        assert_eq!(
+            String::from_utf8_lossy(&r),
+            "CCCCTTTT",
+            "a reverse-strand hit must place RC(unitig)"
+        );
+    }
+
+    #[test]
+    fn no_seeds_yields_no_reference() {
+        let us = unitig_set(&["ACGT"]);
+        assert!(unitig_local_reference(10, &[], &us, 0).is_none());
     }
 }

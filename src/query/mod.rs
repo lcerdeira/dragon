@@ -499,6 +499,11 @@ pub fn search(
             config.max_target_seqs,
             config.align_once,
             config.typing.as_ref(),
+            // An index built from reads has no genome to walk: its stored path
+            // is the input file in read order. The aligner must then build its
+            // reference from the unitigs the seeds hit rather than from that
+            // path. Assemblies keep the existing route.
+            !metadata.input_mode.path_reconstructs_a_genome(),
         );
 
         // Stage 5: post-alignment filters
