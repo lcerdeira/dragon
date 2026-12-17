@@ -71,9 +71,10 @@ record is in [the scaling-limit note](../design/scaling-limit.md).
 **What is measured, and does not depend on threading:**
 
 - A full species-scale collection (10,584 genomes, 1,112 markers) types in 5.2 h
-  on a *single* core with a 93.6 GB peak; a 500-genome collection in about
-  30 min in under 3 GB. Single-core performance is good and the footprint is
-  small.
+  on a *single* core with a 93.6 GB peak; 500 genomes of it take 75 min on one
+  core in 1.8 GB. Both figures are from runs where the core count was enforced
+  by the scheduler's cgroup, not by the (then inert) `-j` flag, and the second
+  has been re-measured since the flag was fixed.
 - **Independent samples scale across processes.** A 24-sample validation cohort
   took roughly ten hours as a serial loop and about thirty minutes as 24
   concurrent single-sample jobs on eight cores each. Whatever the within-process

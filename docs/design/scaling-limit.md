@@ -22,8 +22,15 @@ the sweep is being repeated.
 
 **What survives the retraction**, because it never depended on the thread count:
 
-- Single-core performance and footprint: 10,584 genomes against 1,112 markers in
-  18,875 s with a 93.6 GB peak; 500 genomes in ~1,780 s in 2.7 GB.
+- Single-core performance and footprint, **but only where the core count was
+  enforced by the scheduler rather than by the flag**: 10,584 genomes against
+  1,112 markers in 18,875 s with a 93.6 GB peak (that run had
+  `--cpus-per-task=1`, so the cgroup did the limiting and the figure stands).
+  The companion "500 genomes in ~1,780 s in 2.7 GB" did **not** survive: that
+  run had `--cpus-per-task=64` with `-j 1`, so it was a 64-thread run wearing a
+  single-core label. Re-measured after the fix, with `cores_used` verified at
+  1.00: **4,532 s in 1.8 GB**. The true single-core time is 2.5x the figure
+  previously published, and the memory is lower.
 - Independent samples scale across *processes*: a 24-sample cohort took ~10 h as
   a serial loop and ~30 min as 24 concurrent single-sample jobs.
 - The abstract access-pattern benchmark (below), which sets its own pool

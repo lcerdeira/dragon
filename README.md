@@ -211,8 +211,8 @@ the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for
 95.9%), and SARS-CoV-2 VOC genomes. See [Typing](docs/user-guide/typing.md).
 
 **Runs on one core.** Typing that full CRyPTIC collection against the
-1,112-marker catalogue takes 5.2 h on a *single* core; 500 genomes take 30 min
-in under 3 GB of RAM. How it behaves across thread counts is
+1,112-marker catalogue takes 5.2 h on a *single* core (93.6 GB peak); 500
+genomes of the same collection take 75 min on one core in **1.8 GB**. How it behaves across thread counts is
 [not yet measured](docs/design/scaling-limit.md) — an earlier sweep was invalid
 because `-j` never reached the query thread pool. Independent samples do scale
 across processes, so one sample per job is the way to parallelise today.
