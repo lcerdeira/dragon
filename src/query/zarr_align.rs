@@ -9,31 +9,34 @@
 //! HTTP-lazy variant is future work (path A).
 
 use anyhow::Result;
-use std::collections::HashMap;
 use std::path::Path;
 
 use roaring::RoaringBitmap;
 
 use crate::ds::elias_fano::CumulativeLengthIndex;
-use crate::index::fm::{DragonFmIndex, SeedHit};
+use crate::index::fm::DragonFmIndex;
 use crate::index::paths::{GenomePath, PathIndex};
 use crate::index::unitig::UnitigSet;
 use crate::index::zarr_backend::{ZarrColorIndex, ZarrFmIndex, ZarrPathIndex};
 use crate::io::paf::PafRecord;
-use crate::query::containment::ContainmentHit;
+use crate::query::containment::ColorSource;
 use crate::query::direct_align::direct_align_candidates;
 
-fn revcomp(s: &[u8]) -> Vec<u8> {
-    s.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' | b'a' => b'T',
-            b'T' | b't' => b'A',
-            b'C' | b'c' => b'G',
-            b'G' | b'g' => b'C',
-            o => o,
-        })
-        .collect()
+/// `ColorSource` over a store's colour bitmaps, already materialised in memory
+/// by `load_zarr_ref` (via `load_all_colors`). Lets the Zarr path feed the
+/// shared `containment_rank` without owning a binary `ColorIndex`.
+struct ZarrColorSource<'a> {
+    colors: &'a [RoaringBitmap],
+    num_genomes: u64,
+}
+
+impl ColorSource for ZarrColorSource<'_> {
+    fn get_colors(&self, unitig_id: u32) -> Result<RoaringBitmap> {
+        Ok(self.colors.get(unitig_id as usize).cloned().unwrap_or_default())
+    }
+    fn num_genomes(&self) -> u64 {
+        self.num_genomes
+    }
 }
 
 /// In-memory reference structures materialised once from a Zarr store.
@@ -70,8 +73,9 @@ pub fn load_zarr_ref(zarr: &Path) -> Result<ZarrAlignRef> {
     };
 
     // Materialise colours per unitig (one Roaring bitmap each) in a single
-    // sequential pass — a per-unitig `get_colors` loop re-decompresses each
-    // Zstd chunk once per unitig it contains and dominated start-up time.
+    // sequential pass. A per-unitig `get_colors` loop re-decompresses each
+    // Zstd chunk once per unitig it contains, which dominated start-up on
+    // large stores (>8 min just here on an 18k-genome store).
     let colors: Vec<RoaringBitmap> = zcolors.load_all_colors()?;
 
     // Materialise genome paths (index i == genome i).
@@ -117,80 +121,30 @@ pub fn align_query(
     min_query_coverage: f64,
     align_once: bool,
 ) -> Result<Vec<PafRecord>> {
-    let k = r.k;
-    if query.len() < k {
+    // Candidate selection + containment ranking is delegated to the ONE shared
+    // implementation the binary index path uses (`containment_rank`), via a thin
+    // `ColorSource` over the store's already-materialised colour bitmaps. This is
+    // what stops the two paths from drifting: reverse-strand search, IDF-weighted
+    // ranking, the correct containment denominator, Bayesian posterior tags, the
+    // SPRT early-exit and the pigeonhole fallback all come from there — the Zarr
+    // path no longer re-derives any of it. (Every one of those was, at some
+    // point, a bug in the hand-rolled version this replaces.)
+    let colors = ZarrColorSource {
+        colors: &r.colors,
+        num_genomes: r.path_index.num_genomes() as u64,
+    };
+    let hits = crate::query::containment::containment_rank(
+        query,
+        &r.fm,
+        &colors,
+        r.k,
+        max_seed_freq,
+        None,  // no prebuilt KmerCache: a single query against a single store
+        false, // within-species; cross-species k-tuning is a `search()` concern
+    );
+    if hits.is_empty() {
         return Ok(Vec::new());
     }
-    let total_kmers = query.len() - k + 1;
-    // Spread ~500 sampled seed positions across the query so seeds span the
-    // whole gene (the split-contig fix needs this) while bounding work.
-    let stride = (total_kmers / 500).max(1);
-    // ~1 seed per 16 bp per genome (mirrors the binary-index seed-cap fix).
-    let max_seeds_per_genome = (query.len() / 16).max(64);
-    const CANDIDATE_TARGET: usize = 8000;
-
-    let mut genome_seeds: HashMap<u32, Vec<SeedHit>> = HashMap::new();
-    let mut qpos = 0usize;
-    while qpos < total_kmers {
-        let kmer = &query[qpos..qpos + k];
-        for (is_rev, pat) in [(false, kmer.to_vec()), (true, revcomp(kmer))] {
-            let positions = r.fm.search(&pat);
-            if positions.is_empty() || positions.len() > max_seed_freq {
-                continue;
-            }
-            for pos in positions {
-                if let Some((uid, off)) = r.fm.position_to_unitig(pos) {
-                    if let Some(bm) = r.colors.get(uid as usize) {
-                        for g in bm.iter() {
-                            let bucket = genome_seeds.entry(g).or_default();
-                            if bucket.len() < max_seeds_per_genome {
-                                bucket.push(SeedHit {
-                                    unitig_id: uid,
-                                    offset: off,
-                                    query_pos: qpos,
-                                    match_len: k,
-                                    is_reverse: is_rev,
-                                    sa_count: 0,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        qpos += stride;
-    }
-    if genome_seeds.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut hits: Vec<ContainmentHit> = genome_seeds
-        .into_iter()
-        .map(|(g, seeds)| {
-            // Distinct matched query positions, not seed instances: a k-mer can
-            // seed several unitig positions and both strands, so seeds.len() would
-            // overcount and push containment above 1.0.
-            let shared = seeds
-                .iter()
-                .map(|s| s.query_pos)
-                .collect::<std::collections::HashSet<_>>()
-                .len();
-            ContainmentHit {
-                genome_id: g,
-                containment: shared as f64 / total_kmers.max(1) as f64,
-                shared_kmers: shared,
-                total_query_kmers: total_kmers,
-                info_score: shared as f64,
-                bayes_prob: None,
-                bayes_prob_hc: None,
-                bayes_ani: None,
-                seeds,
-            }
-        })
-        .collect();
-    // Keep the strongest candidates (bounds alignment work).
-    hits.sort_by(|a, b| b.shared_kmers.cmp(&a.shared_kmers));
-    hits.truncate(CANDIDATE_TARGET);
 
     let cap = if max_target_seqs == 0 {
         usize::MAX

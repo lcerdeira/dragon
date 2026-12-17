@@ -86,6 +86,16 @@ enum Commands {
         /// low-biomass clinical specimens.
         #[arg(long)]
         min_abundance: Option<usize>,
+
+        /// Fast build: skip path-index compression (leave it as raw v2 instead of
+        /// re-encoding to the compressed v4/v5 format). The v2→v4 re-encode is the
+        /// dominant finalisation cost on large shards — skipping it speeds the build
+        /// up substantially. Trade-off: the index is larger on disk and the path
+        /// index is loaded into RAM at query time rather than mmap'd lazily, so this
+        /// suits transient or export-only builds, or query hosts with ample RAM.
+        /// Run `dragon compact` (or rebuild without this flag) to compress later.
+        #[arg(long)]
+        fast_build: bool,
     },
 
     /// Search query sequences against a Dragon index
@@ -544,6 +554,7 @@ fn main() -> Result<()> {
             auto,
             input_mode,
             min_abundance,
+            fast_build,
         } => {
             let mode: dragon::index::metadata::InputMode = input_mode.into();
             // An explicit --min-abundance wins; otherwise take the default the
@@ -562,6 +573,19 @@ fn main() -> Result<()> {
                     " — marker absence will be reported as NOT ASSESSED, not as deletion"
                 }
             );
+
+            // `--fast-build` skips the path-index v2→v4/v5 compression during
+            // finalisation (the dominant cost on large shards). The build pipeline
+            // already honours the DRAGON_PATHS_V2 env var in compress_path_index;
+            // the flag simply surfaces that as a documented CLI option, including
+            // for the per-batch builds spawned by --auto.
+            if fast_build {
+                log::info!(
+                    "Fast build: leaving path index uncompressed (v2); larger on disk, \
+                     higher query RAM. Run 'dragon compact' to compress later."
+                );
+                std::env::set_var("DRAGON_PATHS_V2", "1");
+            }
 
             let max_ram_bytes = if low_memory || auto {
                 log::info!(
@@ -1860,6 +1884,20 @@ echo "  Download complete."
             //
             // `kmer_search` is a closure: |kmer| -> Vec<(unitig_id)>
             // `colors_of`  is a closure: |unitig_id| -> Vec<genome_id>
+            /// Reverse complement of a k-mer, for canonical-orientation lookups.
+            fn revcomp_kmer(kmer: &[u8]) -> Vec<u8> {
+                kmer.iter()
+                    .rev()
+                    .map(|&b| match b {
+                        b'A' | b'a' => b'T',
+                        b'T' | b't' => b'A',
+                        b'C' | b'c' => b'G',
+                        b'G' | b'g' => b'C',
+                        other => other,
+                    })
+                    .collect()
+            }
+
             fn containment_over_zarr(
                 seq: &[u8],
                 k: usize,
@@ -1884,7 +1922,20 @@ echo "  Download complete."
                         !matches!(b, b'A'|b'C'|b'G'|b'T'|b'a'|b'c'|b'g'|b't')
                     });
                     if !has_ambig {
-                        let positions = kmer_positions(kmer)?;
+                        // Search BOTH strands. The compacted de Bruijn graph stores
+                        // each unitig in a canonical orientation, so a gene whose
+                        // unitig was canonicalised reverse-complemented does not
+                        // appear forward in the text at all — searching only the
+                        // forward k-mer silently returns nothing for roughly half of
+                        // all sequences. The in-memory path (KmerCache) already
+                        // searches both strands; this one must match it.
+                        let mut positions = kmer_positions(kmer)?;
+                        let rc = revcomp_kmer(kmer);
+                        if rc != kmer {
+                            positions.extend(kmer_positions(&rc)?);
+                            positions.sort_unstable();
+                            positions.dedup();
+                        }
                         if !positions.is_empty() && positions.len() <= 10_000 {
                             kmers_hit += 1;
                             // Collect distinct unitigs this k-mer maps to.

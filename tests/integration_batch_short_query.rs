@@ -35,8 +35,8 @@ fn config(idx: &Path, batch: bool) -> SearchConfig {
         parallel_shards: false,
         cross_species: false,
         align_once: false,
-        typing: None,
-        candidate_target: None,
+        // Any field added to SearchConfig since keeps its default.
+        ..SearchConfig::default()
     }
 }
 
