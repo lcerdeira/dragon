@@ -335,7 +335,14 @@ pub fn search(
     macro_rules! phase {
         ($name:expr, $since:expr) => {{
             let now = std::time::Instant::now();
+            // Own log target, so phase timing can be read with everything else
+            // quiet: RUST_LOG=warn,phase=info. That matters more than it looks.
+            // Timing these phases under RUST_LOG=info made the run take over
+            // twice as long as the same workload without it, because typing
+            // emits a very large number of info lines and each is a write to
+            // stderr -- the instrument was changing what it measured.
             log::info!(
+                target: "phase",
                 "[phase] {:<22} {:>8.1} s  (cumulative {:.1} s)",
                 $name,
                 now.duration_since($since).as_secs_f64(),
@@ -649,6 +656,7 @@ pub fn search(
     log_rss!("after-direct_align");
     let _ = phase!("query loop", t_mark);
     log::info!(
+        target: "phase",
         "[phase] ---- total {:.1} s for {} queries",
         t_start.elapsed().as_secs_f64(),
         queries.len()
