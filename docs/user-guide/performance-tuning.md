@@ -61,39 +61,36 @@ no behaviour at all. Only `dragon index` honoured it, because it passes the
 value to the graph builder directly. This is fixed: `-j` now sizes the thread
 pool for every command.
 
-**How `dragon type` scales with threads: up to four, then it stops.**
+**How `dragon type` scales with threads: to about 2.9x, and no further.**
+Measured on a node with nothing else running on it — 500 *M. tuberculosis*
+genomes against the 1,112-marker catalogue, node-local index, only the thread
+count varied:
 
-```{warning}
-The speedup figures in this table are provisional. The run that produced them
-shared its node with other jobs (32 cores of a 192-core node), and a second run
-of the same workload on a differently-shared node gave 3.35x where this one
-gives 2.20x. An exclusive-node measurement is in progress; treat the ratios as
-uncertain to tens of per cent until it lands. The wall times and memory
-footprints are what was observed and are not in question.
-```
+| `-j` | wall time | speedup | efficiency |
+|------|-----------|---------|-----------|
+| 1  | 3,196 s | 1.00x | 100% |
+| 2  | 2,055 s | 1.55x |  78% |
+| 4  | 1,237 s | 2.58x |  65% |
+| 8  | 1,178 s | 2.71x |  34% |
+| 16 | 1,122 s | 2.85x |  18% |
 
-Measured after the fix, 500 *M. tuberculosis* genomes against the 1,112-marker catalogue,
-one node, index on node-local disk, with the achieved core occupancy verified on
-every point:
+Speedup rises all the way and flattens near 2.9x. Four threads is the default
+and the best value for money: it buys 2.58x at 65% efficiency, where sixteen
+buys 2.85x at 18%. More threads do not *hurt* — an earlier version of this page
+said `-j 16` was slower than `-j 4`, which was an artefact of sharing a node,
+not a property of Dragon.
 
-| `-j` | wall time | speedup | cores actually used | peak RAM |
-|------|-----------|---------|---------------------|----------|
-| 1  | 4,532 s | 1.00x | 1.00 | 1.8 GB |
-| 2  | 3,093 s | 1.47x | 1.87 | 1.8 GB |
-| 4  | **2,058 s** | **2.20x** | 3.15 | 2.0 GB |
-| 8  | 2,153 s | 2.11x | 3.09 | 2.1 GB |
-| 16 | 2,347 s | 1.93x | 3.00 | 2.3 GB |
-| 32 | 2,148 s | 2.11x | 3.12 | 2.4 GB |
+The ceiling is a serial fraction of about 35%: roughly 1,120 s of the 3,196 s
+single-thread run does not parallelise, capping speedup at 2.85x, which is the
+measured asymptote. Phase timing shows the serial part is **not** setup — index
+load takes 0.3 s and the k-mer cache 0.6 s, together 0.03% of the run — so it
+lies inside the per-query work. Locating it is open; see
+[the scaling note](../design/scaling-limit.md).
 
-Four threads is the sweet spot and is the default. Past four the pool is sized
-correctly — the flag works — but the run cannot keep more than about 3.1 cores
-busy, so the extra threads sit idle and `-j 16` is actually *slower* than `-j 4`.
-
-The shape is Amdahl's law, not contention. Fitting the asymptote gives a serial
-fraction of about 47%: roughly 2,150 s of the 4,532 s single-core run is work
-that does not parallelise, which caps speedup at 2.11x however many cores are
-given. The measured asymptote is 2.11x. Which phase that serial half is has not
-been identified yet; see [the scaling note](../design/scaling-limit.md).
+**Measuring this yourself:** ask for the whole node (`--exclusive` under SLURM).
+Three runs of this identical workload gave 2.20x, 3.35x and 2.58x at four
+threads purely according to who else was on the machine, and a neighbour's
+memory traffic shows up in none of the counters a job can read about itself.
 
 **What is measured, and does not depend on threading:**
 

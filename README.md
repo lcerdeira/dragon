@@ -212,11 +212,11 @@ the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for
 
 **Runs on one core.** Typing that full CRyPTIC collection against the
 1,112-marker catalogue takes 5.2 h on a *single* core (93.6 GB peak); 500
-genomes of the same collection take 75 min on one core in **1.8 GB**. Threads help up to four and no further, by a factor
-still being pinned down: `-j 4` cut a 500-genome run to 2,058 s (2.20x) on one
-shared node and to 2,839 s (3.35x) on another, so the *shape* is solid and the
-*ratio* is [not yet settled](docs/design/scaling-limit.md); `-j 16` is slower
-than `-j 4` either way. Four is the default. Independent
+genomes of the same collection take 75 min on one core in **1.8 GB**. Threads help up to about 2.9x and no
+further: on a node with nothing else running, `-j 4` cuts a 500-genome run from
+3,196 s to 1,237 s (2.58x) and `-j 16` reaches 2.85x, because roughly a third of
+the run [does not parallelise](docs/design/scaling-limit.md). Four is the
+default and the best value — 65% efficiency against 18% at sixteen. Four is the default. Independent
 samples scale across processes, so one sample per job remains the way to use a
 big machine.
 
