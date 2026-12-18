@@ -585,9 +585,28 @@ pub fn search(
     let results: Vec<QueryResult> = if use_batch {
         use rayon::prelude::*;
         let cache_ref = kmer_cache.as_ref();
+        // Per-query timing, on the same "phase" target. The phase marks showed
+        // that setup is 0.009% of a run and everything else is this loop, so if
+        // part of the work does not parallelise it is in here. The distribution
+        // is what distinguishes the two possibilities: a few very long queries
+        // mean load imbalance, which caps speedup without any serial code,
+        // while a uniform distribution means the limit is inside the per-query
+        // work itself.
         queries
             .par_iter()
-            .map(|q| process_one(q, cache_ref))
+            .map(|q| {
+                let t = std::time::Instant::now();
+                let r = process_one(q, cache_ref);
+                log::info!(
+                    target: "phase",
+                    "[query] {:.3}\t{}\t{}\t{}",
+                    t.elapsed().as_secs_f64(),
+                    q.seq.len(),
+                    r.alignments.len(),
+                    q.name
+                );
+                r
+            })
             .collect()
     } else {
         // Sequential path — supports seed_dump writer

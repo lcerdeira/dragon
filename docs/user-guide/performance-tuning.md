@@ -61,8 +61,18 @@ no behaviour at all. Only `dragon index` honoured it, because it passes the
 value to the graph builder directly. This is fixed: `-j` now sizes the thread
 pool for every command.
 
-**How `dragon type` scales with threads: up to four, then it stops.** Measured
-after the fix, 500 *M. tuberculosis* genomes against the 1,112-marker catalogue,
+**How `dragon type` scales with threads: up to four, then it stops.**
+
+```{warning}
+The speedup figures in this table are provisional. The run that produced them
+shared its node with other jobs (32 cores of a 192-core node), and a second run
+of the same workload on a differently-shared node gave 3.35x where this one
+gives 2.20x. An exclusive-node measurement is in progress; treat the ratios as
+uncertain to tens of per cent until it lands. The wall times and memory
+footprints are what was observed and are not in question.
+```
+
+Measured after the fix, 500 *M. tuberculosis* genomes against the 1,112-marker catalogue,
 one node, index on node-local disk, with the achieved core occupancy verified on
 every point:
 

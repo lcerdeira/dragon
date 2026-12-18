@@ -25,6 +25,25 @@ limit is a serial fraction, not contention.
 job, only the thread count varied. Core occupancy was recorded per point, which
 is what makes this sweep readable where the previous two were not.
 
+**Provisional, pending an exclusive node.** Neither this sweep nor the phase
+timing had a node to itself, and they disagree. The sweep ran on 32 cores of a
+**192-core** node -- the "32 cores visible" its script printed was the control
+group's view, not the machine's -- leaving 160 cores to other jobs. The phase
+run had 8 cores of a 64-core node with at least three other eight-core jobs
+alongside it. The same workload gave a four-thread speedup of 2.20x in the first
+and 3.35x in the second, so the ratios here are uncertain to tens of per cent
+and the 47% serial fraction derived from them is equally uncertain. An
+exclusive-node run is queued. The wall times are what was observed; it is the
+ratios between nodes that do not hold.
+
+**Phase timing settles one thing regardless, because it is an absolute
+measurement and not a ratio.** There is no serial setup phase. Index load takes
+0.3 s, the k-mer cache 0.6 s at most, and every other setup phase rounds to
+zero: 0.009% of a single-thread run. All the rest is the query loop. So whatever
+does not parallelise is *inside* the per-query work, not in loading, parsing or
+output assembly -- which is where this investigation had been expecting to find
+it.
+
 **The reading, and a correction to how the guard reported it.** The run carried
 a check that flags a point whose occupancy does not track `-j`, and it fired on
 J=8, 16 and 32 with the label "knob not moving". That label is wrong, and the
