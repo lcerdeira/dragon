@@ -8,92 +8,119 @@ inferences here turned out to be wrong.
 
 ## Status
 
-**Mechanism measured, 19 December 2026.** `dragon type` gains about 2.9x from
-threads. The cause is not a serial section: it is that **the same work costs more
-when threads run concurrently**. This is now a direct measurement rather than an
-inference, and it replaces the Amdahl reading published on 18 December.
+**The curve is measured. The mechanism is not.** A mechanism claim published on
+19 December — that concurrency inflates the cost of the work — was withdrawn the
+same day: the measurement behind it was wall-clock time where it needed to be
+processor time, which made it algebraically the same quantity it was supposed to
+corroborate.
 
 ### The curve, on a node with no other jobs
 
-500 *M. tuberculosis* genomes, 1,112 markers, node-local index, 192 of 192 cores
-allocated, zero neighbours.
+500 *M. tuberculosis* genomes, 1,112 markers, node-local index, all 192 logical
+CPUs allocated, zero neighbours.
 
-| `-j` | wall | speedup | efficiency | implied work inflation per thread |
-|------|------|---------|-----------|-----------------------------------|
+| `-j` | wall | speedup | efficiency | `N / speedup` |
+|------|------|---------|-----------|---------------|
 | 1  | 3,195.9 s | 1.00x | 100% | 1.00x |
 | 2  | 2,055.4 s | 1.55x |  78% | 1.29x |
 | 4  | 1,237.2 s | 2.58x |  65% | 1.55x |
 | 8  | 1,178.0 s | 2.71x |  34% | 2.95x |
 | 16 | 1,122.3 s | 2.85x |  18% | 5.61x |
 
-The last column is `N / speedup`. Under a serial-fraction model it would stay at
-1.00x and the speedup would flatten for a different reason. It does not stay at
-1.00x, and that is the finding.
+Peak RSS 1.8–2.4 GB throughout. **These wall times and speedups stand.**
 
-### The direct measurement
+### Why the last column proves nothing
 
-Per-query timing, same workload, same job, summed over all 1,112 markers:
+It was published as "implied work inflation per thread", with the argument that
+under a serial-fraction model it would stay at 1.00x. That argument is false.
+Under Amdahl with serial fraction `f`:
 
-| | queries | summed per-query work |
-|---|---|---|
-| `-j 1` | 1,112 | 7,466.6 s |
-| `-j 4` | 1,112 | **16,003.9 s** |
+```
+S_N = 1 / (f + (1-f)/N)   =>   N / S_N = 1 + (N - 1)f
+```
 
-The identical queries consume **2.14x more CPU-seconds at four threads than at
-one**. Each thread runs at 47% of its solo speed. Nothing was added to the work;
-concurrency made the same work cost more. (That run shared its node, which is
-why its 2.14x exceeds the 1.55x implied by the exclusive curve: its neighbours
-pile on top of Dragon's own threads. The two agree in kind, and the kind is what
-is being established.)
+so the ratio **rises linearly with N even when the total work is exactly
+constant**. It measures nominal allocated capacity, part of which simply sits
+idle; it does not measure work performed. With `f = 0.35` Amdahl predicts 1.35,
+2.05, 3.45 and 6.25 at 2, 4, 8 and 16 threads against the 1.29, 1.55, 2.95 and
+5.61 observed — the column is *consistent with* Amdahl, not evidence against it.
 
-### What this rules out
+### Why the per-query measurement was not independent
 
-**Load imbalance is dead.** The per-query distribution is remarkably flat at
-both thread counts: the slowest single query is 0.3% of the work at `-j 1` and
-0.2% at `-j 4`, the top ten together under 2%, 1,112 queries at a 6.7 s mean.
-The longest query sets a floor of 23.1 s against a perfectly-balanced
+Per-query timing summed over all 1,112 markers gave 7,466.6 s at one thread and
+16,003.9 s at four, reported as a direct 2.14-fold measurement of work
+inflation. It is neither direct nor independent, because the timer is
+`std::time::Instant` — **wall-clock, not processor time**. Summing wall-clock
+durations of queries running on `N` threads recovers approximately `N x` the
+wall time of the loop, by construction:
+
+```
+sum at J=4 = 16,003.9 s  ->  loop wall = 16,003.9 / 4 = 4,001.0 s
+speedup on that node     = 7,466.6 / 4,001.0 = 1.87x
+N / speedup              = 4 / 1.87 = 2.14x
+```
+
+The 2.14x *is* `N / speedup`, arrived at by a longer route. It carries no
+information the table above does not, and inherits the same ambiguity.
+
+### What the per-query data does establish
+
+**Load imbalance is excluded**, and this part does not depend on wall-versus-CPU
+time, because it is a share within one run. The distribution is flat at both
+thread counts: the slowest single query is 0.3% of the run at one thread and
+0.2% at four, the ten slowest under 2%, 1,112 queries at a 6.7 s mean. The
+longest query alone sets a floor of 23.1 s against a perfectly-balanced
 four-thread time of 1,867 s. The work divides almost ideally and still does not
-scale, so rayon's scheduling is not the problem.
+scale, so rayon's scheduling is not the limit.
 
-**The serial-fraction model is wrong**, including the 35% figure published a day
-earlier and the 47% before it. Both were asymptote-fitting that assumed a serial
-section existed; per-query work inflation explains the same curve without one,
-and is measured rather than fitted.
+**Setup is excluded.** Index load 0.3 s, k-mer cache 0.6 s, every other setup
+phase rounds to zero — 0.03% of a run. All the rest is the query loop.
 
-**Setup is not involved**, as phase timing already showed: index load 0.3 s,
-k-mer cache 0.6 s, every other setup phase rounding to zero — 0.03% of a run.
+**Shared-filesystem I/O is excluded.** Staging the whole index to node-local
+disk left the curve unchanged.
 
-### What it points to
+### So the honest position
 
-Contention in the memory hierarchy is now the leading candidate, and for the
-first time on direct evidence rather than the indirect mimalloc result. Work
-inflation under concurrency with a constant instruction workload is what cache,
-TLB and memory-latency contention look like from the outside.
+Sub-linear scaling is demonstrated. Whether the cause is a serial section, work
+that grows under concurrency, or threads stalling on memory while performing
+identical work, is **not** determined by anything measured so far. The three
+remain live, and no mechanism should be asserted in the README, the
+documentation or the manuscript until one is distinguished.
 
-One detail sharpens it. At `-j 1` the most expensive queries are long genes —
-`embB` 3,297 bp at 23.1 s, `fbiC` 2,571 bp at 22.3 s. At `-j 4` the top of the
-list is taken over by `tbbc_*` **lineage barcode markers of 119 bp** carried by
-nearly every genome, which rise from about 10 s to 25 s. Short queries with many
-carriers degrade worst. Those are precisely the queries that do the least
-sequence work per unit of index traversal, i.e. the most index lookups per base,
-which is consistent with the contended resource being index access rather than
-alignment.
+### The measurement that would distinguish them
 
-**A gap in the abstract benchmark, now visible.**
-`src/bin/contention_microbench.rs` scales to 16.3x on 32 threads and is
-insensitive to store size from 24 MB to 978 MB, which was read as ruling the
-access pattern out. It models the bitmap half of the per-query path — read a
-byte range, deserialise, intersect — but **not** the FM-index backward search,
-which is dependent pointer-chasing over a large structure and latency-bound
-rather than bandwidth-bound. That omission is the likely reason it scales where
-Dragon does not. Extending it to include a backward search is the next
-measurement.
+Two instruments, neither needing hardware counters, since `perf` is unavailable
+here:
+
+1. **Per-thread processor time** (`CLOCK_THREAD_CPUTIME_ID`) alongside wall time
+   per query. Summed CPU time that stays constant while wall time rises means
+   threads are idle or descheduled; summed CPU time that rises means they are on
+   core.
+2. **Operation counters** — backward-search steps and bitmap deserialisations
+   per query. This is the one that actually separates the remaining two, because
+   processor time counts stalled cycles and so cannot tell "more work" from "the
+   same work waiting on memory". A constant operation count with rising
+   per-query processor time is a stall. A rising count is redundant work.
+
+### Hardware, corrected
+
+Earlier revisions described the node as "192 cores, 32 MB L3". Both figures were
+misread. The processor is an AMD EPYC 9654P: **96 physical cores, 192 hardware
+threads, 384 MB total L3**. `nproc --all` reports logical CPUs, not cores, and
+`lscpu` on these machines reports L3 **per core-complex**, not per machine — the
+login node of the same cluster shows "16384K" for an EPYC 7352 whose total L3 is
+128 MB, the same error in the same place.
+
+This is not cosmetic. The abstract benchmark's store sizes were chosen to
+bracket a 32 MB cache; against 384 MB, the 24 MB and 196 MB stores both fit in
+L3 and only the 978 MB store exceeds it, so that sweep tested far less about
+cache residency than was claimed for it.
 
 ### Practical consequence
 
-Unchanged, and now better founded. Four threads is the default and the best
-value: 2.58x at 65% efficiency, against 2.85x at 18% for sixteen. Extra threads
-past four are wasteful but not harmful. Independent samples scale across
+Unaffected, since it rests on the wall times. Four threads is the default and
+the best value: 2.58x at 65% efficiency against 2.85x at 18% for sixteen. Extra
+threads past four are wasteful but not harmful. Independent samples scale across
 processes, and that remains the way to use a large machine.
 
 ### Superseded figures, listed so none is quoted again
@@ -101,10 +128,12 @@ processes, and that remains the way to use a large machine.
 The "~1.1x plateau from 2 to 32 threads" (the thread flag never reached the
 pool). The single-core "1,778 s in 2.7 GB" for 500 genomes (a 64-thread run with
 that inert flag; 4,532 s on a shared node, 3,196 s on a clean one). The claim
-that `-j 16` is slower than `-j 4` (shared-node artefact; speedup rises to
-sixteen). The 47% and 35% serial fractions (wrong model, not merely wrong
-numbers). The "10,584 genomes in 18,875 s, 93.6 GB peak" figure stands, its core
-count having been enforced by the scheduler, though it too shared its node.
+that `-j 16` is slower than `-j 4` (shared-node artefact). The 47% and 35%
+serial fractions (fitted on invalid curves). The "2.14x work inflation" and the
+mechanism attributed to it (wall time mistaken for processor time). The node
+description "192 cores, 32 MB L3" (96 cores, 384 MB). The "10,584 genomes in
+18,875 s, 93.6 GB peak" figure stands, its core count having been enforced by
+the scheduler rather than the flag.
 
 ## How this got past three rounds of diagnosis
 

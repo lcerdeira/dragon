@@ -595,12 +595,25 @@ pub fn search(
         queries
             .par_iter()
             .map(|q| {
+                // Wall AND processor time, plus operation counts. Wall time
+                // alone is what invalidated an earlier conclusion: summed over
+                // N threads it recovers N x the loop's wall time by
+                // construction, so it cannot be evidence about work. Processor
+                // time distinguishes idle from busy; the operation counts
+                // distinguish busy from stalled, which no timer can.
+                let _ = crate::instrument::take(); // clear anything left over
                 let t = std::time::Instant::now();
+                let c0 = crate::instrument::thread_cpu_time();
                 let r = process_one(q, cache_ref);
+                let cpu = crate::instrument::thread_cpu_time().saturating_sub(c0);
+                let (lookups, bitmaps) = crate::instrument::take();
                 log::info!(
                     target: "phase",
-                    "[query] {:.3}\t{}\t{}\t{}",
+                    "[query] {:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
                     t.elapsed().as_secs_f64(),
+                    cpu.as_secs_f64(),
+                    lookups,
+                    bitmaps,
                     q.seq.len(),
                     r.alignments.len(),
                     q.name

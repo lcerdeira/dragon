@@ -1,3 +1,4 @@
+pub mod instrument;
 pub mod ds;
 pub mod index;
 pub mod io;

@@ -80,14 +80,14 @@ buys 2.85x at 18%. More threads do not *hurt* — an earlier version of this pag
 said `-j 16` was slower than `-j 4`, which was an artefact of sharing a node,
 not a property of Dragon.
 
-The ceiling is not a serial section. Per-query timing shows the *same* 1,112
-markers consume 7,467 s of work at one thread and 16,004 s at four — identical
-queries, 2.14x the CPU-seconds — so concurrency makes the same work cost more
-rather than leaving part of it unparallelised. Each thread runs at under half
-its solo speed. Load imbalance is ruled out too: the slowest single query is
-0.3% of the run and the top ten under 2%, so the work divides almost ideally.
-Contention in the memory hierarchy is the leading explanation; see
-[the scaling note](../design/scaling-limit.md).
+Why it stops is not established. Load imbalance is excluded — the slowest single
+query is 0.3% of the run and the ten slowest under 2%, so the work divides
+almost ideally — and so are setup and filesystem I/O. Whether the remaining
+cause is a serial section, work that grows under concurrency, or threads
+stalling on memory while doing identical work, no measurement so far
+distinguishes; an earlier version of this page asserted the second and was
+wrong. See [the scaling note](../design/scaling-limit.md) for what each
+candidate would take to confirm.
 
 **Measuring this yourself:** ask for the whole node (`--exclusive` under SLURM).
 Three runs of this identical workload gave 2.20x, 3.35x and 2.58x at four
