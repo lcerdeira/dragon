@@ -14,10 +14,12 @@ same day: the measurement behind it was wall-clock time where it needed to be
 processor time, which made it algebraically the same quantity it was supposed to
 corroborate.
 
-Operation counters have since excluded one of the three branches: the index and
-colour layers perform identical work from one thread to eight, so redundant
-computation there is ruled out. The aligner, which is where the time actually
-is, remains uncounted pending a repeat run.
+Operation counters have since excluded one of the three branches outright: every
+counted quantity — index lookups, colour lookups, alignments, and the 4.82
+billion alignment cells that dominate the cost — is identical to the digit from
+one thread to eight. The work does not grow under concurrency. What is left is a
+stall or a serial section, and the evidence leans to a stall; an exclusive-node
+repeat is running before that is asserted.
 
 ### The curve, on a node with no other jobs
 
@@ -156,6 +158,55 @@ site. The decisive column is **alignment cells per query**: constant across
 thread counts means the threads perform identical work, and the remaining
 explanation is a stall or a scheduling effect; rising means they genuinely do
 more.
+
+### The counters, second half: the work is identical, and that is now measured
+
+Run of 19 December 2026 (job 8211508), the same 1,112 typing queries, counter at
+the aligner's entry this time, node c34, sixteen cores of ninety-six, eighteen
+other jobs resident, two hours forty-six.
+
+| `-j` | wall | speedup | CPU per query | index lookups | colour lookups | alignments | alignment cells |
+|---|---|---|---|---|---|---|---|
+| 1 | 3,465.7 s | 1.00x | 3.0964 s | 230,674 | 39,021 | 26,333 | 4,817,172,083 |
+| 2 | 2,388.5 s | 1.45x | 4.0162 s | 230,674 | 39,021 | 26,333 | 4,817,172,083 |
+| 4 | 1,508.9 s | 2.30x | 4.4232 s | 230,674 | 39,021 | 26,333 | 4,817,172,083 |
+| 8 | 1,528.9 s | 2.27x | 4.8680 s | 230,674 | 39,021 | 26,333 | 4,817,172,083 |
+
+**Every counted quantity is identical at every thread count** — not close,
+identical to the digit, including the 4.82 billion alignment cells that are the
+bulk of the cost. Of the three explanations for the plateau, *work that grows
+under concurrency* is now excluded by measurement in all three layers, the
+dominant one included. Operation counts do not depend on the machine, so the
+eighteen neighbours do not touch this conclusion.
+
+What remains is that the same work takes more processor time per query as
+threads are added: 3.0964 s to 4.8680 s, a factor of **1.57** from one thread to
+eight. Threads are on core — processor time is accruing, not waiting in a run
+queue — and they are performing a bit-identical set of operations more slowly.
+That is the signature of a stall.
+
+**Two cautions before that is read as the mechanism.**
+
+The "CPU ns per alignment cell" column in the job output carries no information
+beyond the processor-time column. Cell count is constant by construction, so
+dividing by it only rescales: the ratio across thread counts is 1.572 either
+way, to three decimals. It is a readability aid, not a second witness. Nor is a
+"cell" an operation performed — wavefront alignment visits O(n·s) cells for edit
+distance s, not the whole query-by-reference box the counter records, so the
+absolute 715 ns is a normalisation against a bounding box and not a per-operation
+cost.
+
+And the processor-time column is still measured on a shared node. Co-tenancy
+moves this quantity: the same J=1 configuration read 3.5501 s per query on c36
+with twenty-two neighbours and 3.0964 s on c34 with eighteen, a 15% spread from
+neighbour load alone. The 57% rise is larger than that drift, but it is not
+separated from it. **Job 8211637 repeats this sweep on an exclusive node**, J up
+to sixteen, which is the measurement that would let the stall be stated as the
+mechanism rather than as the reading most consistent with the evidence.
+
+Until it returns, the claim this record supports is the negative one, and it is
+a strong one: Dragon's query loop performs identical work at one thread and at
+eight, so nothing about the plateau is explained by redundant computation.
 
 ### Hardware, corrected
 
