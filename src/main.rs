@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -11,6 +11,24 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+/// CLI spelling of [`dragon::index::metadata::InputMode`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliInputMode {
+    Assembly,
+    Amplicon,
+    Clinical,
+}
+
+impl From<CliInputMode> for dragon::index::metadata::InputMode {
+    fn from(m: CliInputMode) -> Self {
+        match m {
+            CliInputMode::Assembly => dragon::index::metadata::InputMode::Assembly,
+            CliInputMode::Amplicon => dragon::index::metadata::InputMode::Amplicon,
+            CliInputMode::Clinical => dragon::index::metadata::InputMode::Clinical,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -45,6 +63,29 @@ enum Commands {
         /// Each batch is built separately and merged as an overlay for unified querying.
         #[arg(long)]
         auto: bool,
+
+        /// What the input sequence is. This is a correctness setting, not a
+        /// tuning knob: it decides whether `dragon type` may read a catalogued
+        /// gene's ABSENCE as a deletion (and therefore as resistance).
+        ///
+        ///   assembly — whole-genome assemblies. A gene that fails to align is
+        ///              genuinely deleted, so deletion rules apply.
+        ///   amplicon — targeted panel. A gene not in the panel is silent but
+        ///              not deleted; absence-based rules are withheld.
+        ///   clinical — reads from a clinical/metagenomic specimen, where the
+        ///              organism may be a small fraction of the sample and a
+        ///              gene may simply be uncovered; absence is withheld too.
+        ///
+        /// Also sets the default --min-abundance (1 / 3 / 2 respectively).
+        #[arg(long, value_enum, default_value = "assembly")]
+        input_mode: CliInputMode,
+
+        /// Minimum k-mer multiplicity (GGCAT -s), overriding the default implied
+        /// by --input-mode. Higher values drop sequencing-error k-mers; too high
+        /// also drops a genuinely low-coverage target, which is the real risk on
+        /// low-biomass clinical specimens.
+        #[arg(long)]
+        min_abundance: Option<usize>,
 
         /// Fast build: skip path-index compression (leave it as raw v2 instead of
         /// re-encoding to the compressed v4/v5 format). The v2→v4 re-encode is the
@@ -167,6 +208,57 @@ enum Commands {
         /// Ground truth genome name for labeling training data (used with --dump-seeds)
         #[arg(long)]
         ground_truth: Option<String>,
+    },
+
+    /// Resistance & lineage typing: align a catalogue's reference alleles
+    /// against the indexed genomes and report per-genome resistance
+    /// (QRDR/RRDR/promoter/structural), lineage/genotype, and corpus-wide
+    /// allele frequencies. Uses align-once: each determinant is called once and
+    /// reported across every genome carrying the allele.
+    Type {
+        /// Path to the Dragon index directory
+        #[arg(short, long)]
+        index: PathBuf,
+
+        /// Additional index shards to search in parallel.
+        #[arg(long, value_name = "DIR")]
+        shard: Vec<PathBuf>,
+
+        /// Typing catalogue (TOML). See `catalogues/`.
+        #[arg(short, long)]
+        catalogue: PathBuf,
+
+        /// Output prefix. Writes `<prefix>.typing.tsv` (per genome) and
+        /// `<prefix>.alleles.tsv` (corpus allele frequencies). Use "-" for the
+        /// per-genome report on stdout only.
+        #[arg(short, long, default_value = "-")]
+        output: String,
+
+        /// Number of threads
+        #[arg(short = 'j', long, default_value = "4")]
+        threads: usize,
+
+        /// Maximum RAM usage in GB
+        #[arg(long, default_value = "4.0")]
+        max_ram: f64,
+
+        /// Max genomes reported per marker (surveillance scale). 0 = no cap.
+        #[arg(long, default_value = "100000")]
+        max_target_seqs: usize,
+
+        /// Minimum alignment identity to type a marker hit (0.0-1.0)
+        #[arg(long, default_value = "0.85")]
+        min_identity: f64,
+
+        /// Minimum query coverage to type a marker hit (0.0-1.0)
+        #[arg(long, default_value = "0.6")]
+        min_query_coverage: f64,
+
+        /// Minimum chain score. Defaults to 0 because typing catalogues contain
+        /// very short markers (lineage-barcode windows) that never reach the
+        /// gene-tuned threshold used by `search`.
+        #[arg(long, default_value = "0")]
+        min_chain_score: f64,
     },
 
     /// Display information about a Dragon index
@@ -446,6 +538,38 @@ enum Commands {
     },
 }
 
+/// Size rayon's global pool from `--threads`/`-j`.
+///
+/// Without this, `-j` is accepted, stored in `SearchConfig::threads` and never
+/// read: the query path's `par_iter` runs on rayon's default pool, which is one
+/// thread per logical core the process can see. Two consequences, both real.
+///
+/// For users, `-j` silently did nothing for `search` and `type`; only
+/// `index` honoured it, by passing it to the graph builder directly.
+///
+/// For measurement, it invalidated a thread-scaling sweep: running `-j 1`
+/// through `-j 32` inside a single 32-core allocation ran the SAME
+/// configuration thirty-two-fold and measured its noise. The apparent "1.1x
+/// plateau" was that artefact. Numbers from before this fix mean nothing unless
+/// each point had its own core allocation.
+///
+/// Called once per invocation, before any parallel work. A failure here is not
+/// fatal -- it only means the default pool stands -- but it is reported, since
+/// silently ignoring the flag is the bug being fixed.
+fn install_thread_pool(threads: usize) {
+    if threads == 0 {
+        return; // 0 means "let rayon decide", which is its default anyway
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build_global() {
+        Ok(()) => log::debug!("rayon global pool: {} threads", threads),
+        Err(e) => log::warn!(
+            "could not set the thread pool to {} threads ({e}); \
+             rayon's default of one per core is in effect",
+            threads
+        ),
+    }
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -460,11 +584,27 @@ fn main() -> Result<()> {
             low_memory,
             max_ram,
             auto,
+            input_mode,
+            min_abundance,
             fast_build,
         } => {
+            let mode: dragon::index::metadata::InputMode = input_mode.into();
+            // An explicit --min-abundance wins; otherwise take the default the
+            // input kind implies.
+            let min_abundance = min_abundance.unwrap_or_else(|| mode.default_min_abundance());
             log::info!("Dragon index construction");
             log::info!("Input: {:?}", input);
             log::info!("Output: {:?}", output);
+            log::info!(
+                "Input mode: {} (min-abundance {}){}",
+                mode.as_str(),
+                min_abundance,
+                if mode.absence_is_evidence() {
+                    ""
+                } else {
+                    " — marker absence will be reported as NOT ASSESSED, not as deletion"
+                }
+            );
 
             // `--fast-build` skips the path-index v2→v4/v5 compression during
             // finalisation (the dominant cost on large shards). The build pipeline
@@ -493,7 +633,9 @@ fn main() -> Result<()> {
                 log::info!("Auto-batching enabled: will split large collections if needed");
                 dragon::index::auto_batch::build_index_auto(&input, &output, kmer_size, threads, max_ram_bytes)?;
             } else {
-                dragon::index::build_index_with_options(&input, &output, kmer_size, threads, max_ram_bytes)?;
+                dragon::index::build_index_full(
+                    &input, &output, kmer_size, threads, max_ram_bytes, min_abundance, mode,
+                )?;
             }
         }
 
@@ -590,6 +732,7 @@ fn main() -> Result<()> {
                 _ => (max_target_seqs, min_identity, min_query_coverage, !no_batch, !no_parallel_shards, false),
             };
 
+            install_thread_pool(effective_threads);
             let config = dragon::query::SearchConfig {
                 index_dir: index.clone().into(),
                 min_seed_len,
@@ -610,6 +753,8 @@ fn main() -> Result<()> {
                 parallel_shards: eff_parallel_shards,
                 cross_species: eff_cross_species,
                 align_once,
+                typing: None,
+                candidate_target: None,
             };
 
             let results = if shard.is_empty() {
@@ -694,6 +839,214 @@ fn main() -> Result<()> {
                 "Search complete: {} queries, {} total alignments",
                 results.len(),
                 results.iter().map(|r| r.alignments.len()).sum::<usize>()
+            );
+        }
+
+        Commands::Type {
+            index,
+            shard,
+            catalogue,
+            output,
+            threads,
+            max_ram,
+            max_target_seqs,
+            min_identity,
+            min_query_coverage,
+            min_chain_score,
+        } => {
+            log::info!("Dragon type: resistance & lineage typing");
+
+            let ctx = dragon::typing::TypingContext::from_path(&catalogue)
+                .context("loading typing catalogue")?;
+
+            // Only markers with a real DNA reference can be used as queries;
+            // skip (and warn about) any left as a placeholder.
+            let is_dna = |s: &str| {
+                !s.is_empty() && s.bytes().all(|b| matches!(b, b'A'|b'C'|b'G'|b'T'|b'a'|b'c'|b'g'|b't'|b'N'|b'n'))
+            };
+            let mut fasta = String::new();
+            let mut usable = 0usize;
+            for m in &ctx.catalogue.markers {
+                if is_dna(&m.ref_cds) {
+                    fasta.push('>');
+                    fasta.push_str(&m.name);
+                    fasta.push('\n');
+                    fasta.push_str(&m.ref_cds);
+                    fasta.push('\n');
+                    usable += 1;
+                } else {
+                    log::warn!(
+                        "marker '{}' has a placeholder/invalid ref_cds — skipping. \
+                         Populate it with the real reference CDS to type this gene.",
+                        m.name
+                    );
+                }
+            }
+            if usable == 0 {
+                anyhow::bail!(
+                    "no usable markers in catalogue '{}': every ref_cds is a placeholder. \
+                     Populate reference sequences (e.g. from CT18 / H37Rv) first.",
+                    catalogue.display()
+                );
+            }
+            log::info!("typing with {}/{} markers", usable, ctx.catalogue.markers.len());
+
+            // Write the marker reference alleles as the query set.
+            let query_path = std::env::temp_dir()
+                .join(format!("dragon_type_query_{}.fa", std::process::id()));
+            std::fs::write(&query_path, fasta).context("writing marker query FASTA")?;
+
+            install_thread_pool(threads);
+            let config = dragon::query::SearchConfig {
+                index_dir: index.clone().into(),
+                min_seed_len: 15,
+                max_seed_freq: 10_000,
+                // Typing catalogues mix long CDS markers with very short ones
+                // (lineage-barcode windows are ~120 bp). A chain-score floor
+                // tuned for genes silently discards every short marker — it
+                // dropped all 1,081 TB barcode windows, so no lineage was ever
+                // called. Identity and coverage are the meaningful filters here.
+                min_chain_score,
+                max_target_seqs: if max_target_seqs == 0 { usize::MAX } else { max_target_seqs },
+                threads,
+                max_ram_gb: max_ram,
+                min_identity,
+                min_query_coverage,
+                min_score_ratio: 0.0,
+                no_ml: false,
+                ml_weights_path: None,
+                dump_seeds_path: None,
+                ground_truth_genome: None,
+                // Set per length class below — batch mode is unsafe for short
+                // markers (see the partitioning code).
+                batch_queries: true,
+                parallel_shards: true,
+                cross_species: false,
+                align_once: true, // typing rides the align-once path
+                typing: Some(ctx.clone()),
+                // Surveillance typing must see EVERY carrier. The default cap
+                // fills the candidate set with wild-type carriers of a core
+                // gene and then stops, so genomes carrying a variant unitig at
+                // the locus are never aligned — on 12,845 Typhi genomes that
+                // lost the parC marker for 801/818 (98%) of the parC S80I
+                // carriers, i.e. it discarded precisely the resistant genomes.
+                candidate_target: Some(u64::MAX),
+            };
+
+            // Search one LENGTH CLASS at a time.
+            //
+            // Batch mode builds a single KmerCache for one `primary_k` chosen
+            // across the whole query set. A typing catalogue spans three orders
+            // of magnitude — ~120 bp lineage-barcode windows, ~200 bp promoter
+            // windows, multi-kb CDS — and the classes need different k. Batching
+            // them together silently returns ZERO hits for whichever class is
+            // outvoted: with genes only, all 1,081 barcode windows vanished (no
+            // lineage ever called); once barcodes dominated the catalogue it
+            // flipped and the genes lost their hits instead (rifampicin
+            // sensitivity fell from 94.9% to 49.6%). Both failures are silent.
+            //
+            // Partitioning keeps batch-mode speed while making each batch
+            // length-homogeneous.
+            let class_of = |len: usize| -> usize {
+                if len < 300 { 0 } else if len < 1500 { 1 } else { 2 }
+            };
+            let mut by_class: std::collections::BTreeMap<usize, Vec<&dragon::typing::catalogue::Marker>> =
+                std::collections::BTreeMap::new();
+            for m in &ctx.catalogue.markers {
+                if is_dna(&m.ref_cds) {
+                    by_class.entry(class_of(m.ref_cds.len())).or_default().push(m);
+                }
+            }
+
+            let mut records = Vec::new();
+            for (class, markers) in &by_class {
+                let mut fasta = String::new();
+                for m in markers {
+                    fasta.push('>');
+                    fasta.push_str(&m.name);
+                    fasta.push('\n');
+                    fasta.push_str(&m.ref_cds);
+                    fasta.push('\n');
+                }
+                let qp = std::env::temp_dir().join(format!(
+                    "dragon_type_q{}_{}.fa", class, std::process::id()));
+                std::fs::write(&qp, fasta).context("writing marker query FASTA")?;
+                log::info!(
+                    "typing length-class {} ({} markers, {}..{} bp)",
+                    class, markers.len(),
+                    markers.iter().map(|m| m.ref_cds.len()).min().unwrap_or(0),
+                    markers.iter().map(|m| m.ref_cds.len()).max().unwrap_or(0),
+                );
+
+                let results = if shard.is_empty() {
+                    dragon::query::search_with_overlays(&qp, &config)?
+                } else {
+                    let mut all = vec![index.clone()];
+                    all.extend(shard.clone());
+                    dragon::query::search_multi_index(&qp, &all, &config)?
+                };
+                let _ = std::fs::remove_file(&qp);
+
+                for result in &results {
+                    for aln in &result.alignments {
+                        let mut r = aln.clone();
+                        r.query_name = result.query_name.clone();
+                        records.push(r);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&query_path);
+            // The input mode is a property of how the index was BUILT, so it is
+            // read back from the index rather than re-asked here — the user
+            // cannot forget it at typing time, and an amplicon index can never
+            // silently yield deletion calls. Shards are assumed homogeneous; a
+            // mismatch is reported rather than silently resolved.
+            let input_mode = dragon::index::metadata::load_metadata(&index)
+                .map(|m| m.input_mode)
+                .unwrap_or_default();
+            for sh in &shard {
+                if let Ok(m) = dragon::index::metadata::load_metadata(sh) {
+                    if m.input_mode != input_mode {
+                        log::warn!(
+                            "shard {:?} was built as '{}' but the primary index is '{}'; \
+                             using the primary index's mode — absence-based calls may be \
+                             unreliable across this mix",
+                            sh,
+                            m.input_mode.as_str(),
+                            input_mode.as_str()
+                        );
+                    }
+                }
+            }
+            if !input_mode.absence_is_evidence() {
+                log::info!(
+                    "input mode '{}': marker absence is NOT evidence of deletion — \
+                     affected markers reported as not_assessed",
+                    input_mode.as_str()
+                );
+            }
+            let report = dragon::typing::report::build_report_with_mode(
+                &records,
+                &ctx.catalogue,
+                input_mode,
+            );
+
+            if output == "-" {
+                let mut w = std::io::stdout();
+                dragon::typing::report::write_tsv(&mut w, &report)?;
+            } else {
+                let per_genome = format!("{}.typing.tsv", output);
+                let alleles = format!("{}.alleles.tsv", output);
+                let mut w1 = std::fs::File::create(&per_genome)?;
+                dragon::typing::report::write_tsv(&mut w1, &report)?;
+                let mut w2 = std::fs::File::create(&alleles)?;
+                dragon::typing::report::write_allele_freq_tsv(&mut w2, &report)?;
+                log::info!("wrote {} and {}", per_genome, alleles);
+            }
+            log::info!(
+                "typed {} genomes; {} distinct alleles across the corpus",
+                report.genomes.len(),
+                report.allele_counts.len()
             );
         }
 

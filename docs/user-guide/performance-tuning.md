@@ -7,7 +7,7 @@
 | RAM (query) | 4 GB | 8 GB | Dragon stays <4 GB; extra for OS |
 | RAM (index build) | 8 GB | 32-64 GB | SA-IS construction |
 | Storage | SSD | NVMe SSD | Memory-mapped access; HDD 5-10x slower |
-| CPU | 2 cores | 8+ cores | Parallel queries via rayon |
+| CPU | 2 cores | 2 cores | See "Threads" below — more cores do **not** make `dragon type` faster |
 
 ## SSD vs HDD
 
@@ -51,6 +51,60 @@ dragon search \
   --max-ram 2.0 \
   --threads 2
 ```
+
+## Threads: what `-j` does and does not buy
+
+**What `-j` did before version 0.1.1: nothing.** It was parsed, stored in the
+search configuration and never read. Query and typing work ran on rayon's
+default pool — one thread per core the process could see — so the flag changed
+no behaviour at all. Only `dragon index` honoured it, because it passes the
+value to the graph builder directly. This is fixed: `-j` now sizes the thread
+pool for every command.
+
+**How `dragon type` scales with threads: to about 2.9x, and no further.**
+Measured on a node with nothing else running on it — 500 *M. tuberculosis*
+genomes against the 1,112-marker catalogue, node-local index, only the thread
+count varied:
+
+| `-j` | wall time | speedup | efficiency |
+|------|-----------|---------|-----------|
+| 1  | 3,196 s | 1.00x | 100% |
+| 2  | 2,055 s | 1.55x |  78% |
+| 4  | 1,237 s | 2.58x |  65% |
+| 8  | 1,178 s | 2.71x |  34% |
+| 16 | 1,122 s | 2.85x |  18% |
+
+Speedup rises all the way and flattens near 2.9x. Four threads is the default
+and the best value for money: it buys 2.58x at 65% efficiency, where sixteen
+buys 2.85x at 18%. More threads do not *hurt* — an earlier version of this page
+said `-j 16` was slower than `-j 4`, which was an artefact of sharing a node,
+not a property of Dragon.
+
+Why it stops is not established. Load imbalance is excluded — the slowest single
+query is 0.3% of the run and the ten slowest under 2%, so the work divides
+almost ideally — and so are setup and filesystem I/O. Whether the remaining
+cause is a serial section, work that grows under concurrency, or threads
+stalling on memory while doing identical work, no measurement so far
+distinguishes; an earlier version of this page asserted the second and was
+wrong. See [the scaling note](../design/scaling-limit.md) for what each
+candidate would take to confirm.
+
+**Measuring this yourself:** ask for the whole node (`--exclusive` under SLURM).
+Three runs of this identical workload gave 2.20x, 3.35x and 2.58x at four
+threads purely according to who else was on the machine, and a neighbour's
+memory traffic shows up in none of the counters a job can read about itself.
+
+**What is measured, and does not depend on threading:**
+
+- A full species-scale collection (10,584 genomes, 1,112 markers) types in 5.2 h
+  on a *single* core with a 93.6 GB peak; 500 genomes of it take 75 min on one
+  core in 1.8 GB. Both figures are from runs where the core count was enforced
+  by the scheduler's cgroup, not by the (then inert) `-j` flag, and the second
+  has been re-measured since the flag was fixed.
+- **Independent samples scale across processes.** A 24-sample validation cohort
+  took roughly ten hours as a serial loop and about thirty minutes as 24
+  concurrent single-sample jobs on eight cores each. Whatever the within-process
+  answer turns out to be, one sample per job is a sound way to parallelise.
 
 ## Scaling guidelines
 

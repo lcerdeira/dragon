@@ -1,0 +1,323 @@
+# Scaling limit: what is measured, what is refuted, what is still open
+
+Dragon's typing throughput does not improve with thread count. This note is the
+experimental record for that: what was measured, which explanations are dead
+and why, and what has not been shown. It is deliberately explicit about the
+difference between an observation and an inference, because three successive
+inferences here turned out to be wrong.
+
+## Status
+
+**The curve is measured. The mechanism is not.** A mechanism claim published on
+19 December — that concurrency inflates the cost of the work — was withdrawn the
+same day: the measurement behind it was wall-clock time where it needed to be
+processor time, which made it algebraically the same quantity it was supposed to
+corroborate.
+
+Operation counters have since excluded one of the three branches: the index and
+colour layers perform identical work from one thread to eight, so redundant
+computation there is ruled out. The aligner, which is where the time actually
+is, remains uncounted pending a repeat run.
+
+### The curve, on a node with no other jobs
+
+500 *M. tuberculosis* genomes, 1,112 markers, node-local index, all 192 logical
+CPUs allocated, zero neighbours.
+
+| `-j` | wall | speedup | efficiency | `N / speedup` |
+|------|------|---------|-----------|---------------|
+| 1  | 3,195.9 s | 1.00x | 100% | 1.00x |
+| 2  | 2,055.4 s | 1.55x |  78% | 1.29x |
+| 4  | 1,237.2 s | 2.58x |  65% | 1.55x |
+| 8  | 1,178.0 s | 2.71x |  34% | 2.95x |
+| 16 | 1,122.3 s | 2.85x |  18% | 5.61x |
+
+Peak RSS 1.8–2.4 GB throughout. **These wall times and speedups stand.**
+
+### Why the last column proves nothing
+
+It was published as "implied work inflation per thread", with the argument that
+under a serial-fraction model it would stay at 1.00x. That argument is false.
+Under Amdahl with serial fraction `f`:
+
+```
+S_N = 1 / (f + (1-f)/N)   =>   N / S_N = 1 + (N - 1)f
+```
+
+so the ratio **rises linearly with N even when the total work is exactly
+constant**. It measures nominal allocated capacity, part of which simply sits
+idle; it does not measure work performed. With `f = 0.35` Amdahl predicts 1.35,
+2.05, 3.45 and 6.25 at 2, 4, 8 and 16 threads against the 1.29, 1.55, 2.95 and
+5.61 observed — the column is *consistent with* Amdahl, not evidence against it.
+
+### Why the per-query measurement was not independent
+
+Per-query timing summed over all 1,112 markers gave 7,466.6 s at one thread and
+16,003.9 s at four, reported as a direct 2.14-fold measurement of work
+inflation. It is neither direct nor independent, because the timer is
+`std::time::Instant` — **wall-clock, not processor time**. Summing wall-clock
+durations of queries running on `N` threads recovers approximately `N x` the
+wall time of the loop, by construction:
+
+```
+sum at J=4 = 16,003.9 s  ->  loop wall = 16,003.9 / 4 = 4,001.0 s
+speedup on that node     = 7,466.6 / 4,001.0 = 1.87x
+N / speedup              = 4 / 1.87 = 2.14x
+```
+
+The 2.14x *is* `N / speedup`, arrived at by a longer route. It carries no
+information the table above does not, and inherits the same ambiguity.
+
+### What the per-query data does establish
+
+**Load imbalance is excluded**, and this part does not depend on wall-versus-CPU
+time, because it is a share within one run. The distribution is flat at both
+thread counts: the slowest single query is 0.3% of the run at one thread and
+0.2% at four, the ten slowest under 2%, 1,112 queries at a 6.7 s mean. The
+longest query alone sets a floor of 23.1 s against a perfectly-balanced
+four-thread time of 1,867 s. The work divides almost ideally and still does not
+scale, so rayon's scheduling is not the limit.
+
+**Setup is excluded.** Index load 0.3 s, k-mer cache 0.6 s, every other setup
+phase rounds to zero — 0.03% of a run. All the rest is the query loop.
+
+**Shared-filesystem I/O is excluded.** Staging the whole index to node-local
+disk left the curve unchanged.
+
+### So the honest position
+
+Sub-linear scaling is demonstrated. Whether the cause is a serial section, work
+that grows under concurrency, or threads stalling on memory while performing
+identical work, is **not** determined by anything measured so far. The three
+remain live, and no mechanism should be asserted in the README, the
+documentation or the manuscript until one is distinguished.
+
+### The measurement that would distinguish them
+
+Two instruments, neither needing hardware counters, since `perf` is unavailable
+here:
+
+1. **Per-thread processor time** (`CLOCK_THREAD_CPUTIME_ID`) alongside wall time
+   per query. Summed CPU time that stays constant while wall time rises means
+   threads are idle or descheduled; summed CPU time that rises means they are on
+   core.
+2. **Operation counters** — backward-search steps and bitmap deserialisations
+   per query. This is the one that actually separates the remaining two, because
+   processor time counts stalled cycles and so cannot tell "more work" from "the
+   same work waiting on memory". A constant operation count with rising
+   per-query processor time is a stall. A rising count is redundant work.
+
+### The counters, first half: two of the three layers do constant work
+
+Run of 19 December 2026 (job 8202253), 1,112 typing queries, node c36, sixteen
+cores of ninety-six, **twenty-two other jobs resident**, three and a half hours.
+
+| `-j` | wall | speedup | CPU per query | index lookups | colour lookups |
+|---|---|---|---|---|---|
+| 1 | 3,979.2 s | 1.00x | 3.5501 s | 230,674 | 39,021 |
+| 2 | 2,841.6 s | 1.40x | 4.6950 s | 230,674 | 39,021 |
+| 4 | 2,042.8 s | 1.95x | 5.4221 s | 230,674 | 39,021 |
+| 8 | 2,320.1 s | 1.72x | 8.1161 s | 230,674 | 39,021 |
+
+**What this establishes.** The operation counts are identical bit for bit at
+every thread count: 207.4 index lookups and 35.1 colour lookups per query,
+unchanged from one thread to eight. An operation count is a property of the
+computation, not of the machine it ran on, so this result survives the
+twenty-two neighbours entirely. The index and colour layers do not recompute,
+retry, or duplicate work per thread. Of the three live explanations, *redundant
+computation in those two layers* is now excluded by measurement rather than by
+argument. It is the first finding in this investigation that is not a timing
+artefact.
+
+**What it does not establish, and why the sweep is being repeated.** The
+alignment counter read **zero** at every thread count, which is a counter fault,
+not an absence: it sat on one of `wfa_run`'s three call sites instead of on
+`wfa_run` itself. That is the same error as the colour counter two runs earlier
+— counting where a function is called rather than where it is entered — and a
+counter in the wrong place reads exactly like work that never happens.
+
+This matters because the unmeasured layer is the expensive one. At one thread,
+3.5501 s of processor time against 207.4 index lookups is **17 ms per lookup**,
+which no bounded binary search over a suffix array costs. The time is in the
+aligner, and the aligner is precisely what went uncounted.
+
+**The processor-time column is also confounded**, and should not be read as
+evidence on its own. The four points ran sequentially over three and a half
+hours on a node shared with twenty-two other jobs, so neighbour load differed
+between the first point and the last; processor time counts stalled cycles,
+which neighbours inflate. The job's own wall curve shows the contention plainly
+— 1.72x at eight threads here against 2.71x on the clean node — so the rise from
+3.55 s to 8.12 s per query cannot be separated from the machine it was measured
+on.
+
+Job 8211508 repeats the sweep with the counter at the aligner's entry, verified
+before submission by a unit test that fails if it ever moves back to a call
+site. The decisive column is **alignment cells per query**: constant across
+thread counts means the threads perform identical work, and the remaining
+explanation is a stall or a scheduling effect; rising means they genuinely do
+more.
+
+### Hardware, corrected
+
+Earlier revisions described the node as "192 cores, 32 MB L3". Both figures were
+misread. The processor is an AMD EPYC 9654P: **96 physical cores, 192 hardware
+threads, 384 MB total L3**. `nproc --all` reports logical CPUs, not cores, and
+`lscpu` on these machines reports L3 **per core-complex**, not per machine — the
+login node of the same cluster shows "16384K" for an EPYC 7352 whose total L3 is
+128 MB, the same error in the same place.
+
+This is not cosmetic. The abstract benchmark's store sizes were chosen to
+bracket a 32 MB cache; against 384 MB, the 24 MB and 196 MB stores both fit in
+L3 and only the 978 MB store exceeds it, so that sweep tested far less about
+cache residency than was claimed for it.
+
+### Practical consequence
+
+Unaffected, since it rests on the wall times. Four threads is the default and
+the best value: 2.58x at 65% efficiency against 2.85x at 18% for sixteen. Extra
+threads past four are wasteful but not harmful. Independent samples scale across
+processes, and that remains the way to use a large machine.
+
+### Superseded figures, listed so none is quoted again
+
+The "~1.1x plateau from 2 to 32 threads" (the thread flag never reached the
+pool). The single-core "1,778 s in 2.7 GB" for 500 genomes (a 64-thread run with
+that inert flag; 4,532 s on a shared node, 3,196 s on a clean one). The claim
+that `-j 16` is slower than `-j 4` (shared-node artefact). The 47% and 35%
+serial fractions (fitted on invalid curves). The "2.14x work inflation" and the
+mechanism attributed to it (wall time mistaken for processor time). The node
+description "192 cores, 32 MB L3" (96 cores, 384 MB). The "10,584 genomes in
+18,875 s, 93.6 GB peak" figure stands, its core count having been enforced by
+the scheduler rather than the flag.
+
+## How this got past three rounds of diagnosis
+
+Worth recording, because the failure was methodological rather than technical.
+Each round asked "what is the cause of the plateau" and none asked "is the
+plateau real". The plateau was an artefact of a flag that never reached the
+thread pool, so every point ran the same way. The CPU-occupancy figures made
+thread count look controlled, but those came from a *different* job set in which
+each point had its own `--cpus-per-task`, so the cgroup -- not the flag -- was
+doing the limiting. Mixing figures from two job designs is what hid the defect.
+
+The practice that caught it, and that any future sweep should keep: record the
+achieved occupancy on every point and refuse to interpret a row where it does
+not track the request. Verify the knob moves before interpreting what it moves.
+
+## Keep these four quantities apart
+
+Conflating them is what produced two of the wrong diagnoses, so they are
+reported separately here and should be in any future run.
+
+| quantity | what it answers | how it is obtained |
+|---|---|---|
+| **wall time** | how long the run took | elapsed clock |
+| **CPU occupancy** | whether the threads were on-core at all | accumulated process CPU time ÷ wall time |
+| **computational cost** | how much work was actually performed | operation counters, or `perf stat` instructions retired |
+| **parallel efficiency** | whether the threads bought anything | speedup ÷ thread count |
+
+The trap worth naming: **CPU time counts stalled cycles.** A run that burns
+224 CPU-hours where one thread burns 3.6 has not necessarily done more work —
+it may have done identical work while waiting on memory. CPU time cannot tell
+those apart. Instructions retired, or a direct count of the operations
+performed, can.
+
+## The measurement
+
+Identical workload throughout: 1,112 catalogue markers against one index of 500
+*M. tuberculosis* genomes (190 MB), one node, index on node-local disk, only
+the thread count varied. Both allocator variants ran back to back in a single
+job so that nothing but the allocator differed.
+
+| threads | wall (system alloc) | speedup | efficiency | peak RSS |
+|---------|--------------------|---------|-----------|----------|
+| 1  | 2620.0 s | 1.00x | 100% | 2.4 GB |
+| 2  | 2383.5 s | 1.10x |  55% | 2.3 GB |
+| 4  | 2345.4 s | 1.12x |  28% | 2.3 GB |
+| 8  | 2357.4 s | 1.11x |  14% | 2.4 GB |
+| 16 | 2407.1 s | 1.09x |   7% | 2.1 GB |
+| 32 | 2381.9 s | 1.10x |   3% | 2.1 GB |
+
+Six points, 3% spread from 2 threads on. A plateau, not a decline — an earlier
+single observation of 0.74x at four threads came from a node shared with other
+jobs and did not reproduce.
+
+**CPU occupancy, measured separately.** Accumulated process CPU time ÷ wall
+time gives 0.99, 3.93, 15.4, 31.1 and 61.1 cores in use when 1, 4, 16, 32 and
+64 are requested. The threads are on-core. This rules out idle threads and
+blocking, and rules out nothing else.
+
+**Full-scale anchor.** The complete CRyPTIC collection (10,584 genomes, same
+catalogue) types in 18,875 s on a single core — 2,018 genomes/hour — with a
+93.6 GB peak resident set.
+
+## Hypotheses tested before the flag defect was found
+
+These were aimed at a plateau that did not exist, so none of them explains the
+real curve above. Two of the three still stand as mechanism checks, because
+they were settled by reading the code or changing the storage rather than by
+the broken sweep. The allocator A/B does not: it compared two allocators that
+both ran on the same default pool.
+
+1. **Shared filesystem I/O.** The index was read over NFS. Copying all 79 GB to
+   node-local disk (3.5 TB of real local ext3 per node) first left the curve
+   unchanged.
+
+2. **Nested rayon parallelism.** The hypothesis was that the outer `par_iter`
+   over markers spawned inner parallel work, thrashing a shared pool. It does
+   not: the only inner `par_iter`s are in `KmerCache::build`, which runs once
+   per shard *before* the query loop. There is one level of parallelism.
+
+3. **Allocator serialisation.** The per-query path allocates a fresh
+   `RoaringBitmap` per distinct matched unitig and holds no `Mutex`, `RwLock`
+   or atomic anywhere. Switching the global allocator to mimalloc made it
+   *slower*:
+
+   | threads | system | mimalloc |
+   |---------|--------|----------|
+   | 1 | 2620.0 s | 2599.5 s (tie — the control) |
+   | 2 | 2383.5 s | 2745.5 s (15% slower) |
+   | 4 | 2345.4 s | 2736.6 s (17% slower) |
+
+   Plateau 0.95x against 1.10–1.12x, with peak RSS up from 2.4 to 3.1 GB. The
+   tie at one thread is the control: with a single thread there is no allocator
+   contention to remove, so the two must agree there, and they do. mimalloc was
+   reverted.
+
+## Indirect evidence, labelled as such
+
+mimalloc allocates from per-thread arenas, which spreads allocations over more
+pages, and it both slowed down and used more memory. That is *consistent with*
+a locality or bandwidth limit. It is not a demonstration of one: several other
+mechanisms would produce the same sign. Recorded as a lead, not a conclusion.
+
+## Open: separating the pattern from the biology
+
+`src/bin/contention_microbench.rs` reproduces only the per-query access pattern
+— read a byte range from a large shared immutable buffer, deserialise a roaring
+bitmap, intersect, accumulate into a per-query map — with no index, catalogue,
+alignment or I/O, and counts the operations it performs so that work and stall
+stay distinguishable.
+
+At a 24 MB store on a laptop it **scales**: 1.84x at two threads and 3.10x at
+four (92% and 78% efficiency) with the deserialisation count constant across
+thread counts. So the access pattern is not inherently unscalable, and the
+remaining question is what differs at the real scale.
+
+The sweep that answers it varies **store size** at each thread count. If
+scaling degrades as the shared buffer grows past cache while the operation
+count stays constant, the limit is memory locality or bandwidth. If it
+plateaus at every size, the limit is in the pattern and index size is
+incidental. Pair with `perf stat -e instructions,cycles,cache-misses,
+LLC-load-misses`: a flat instruction count with falling IPC is a stall, a
+rising instruction count is redundant work, and the two call for different
+fixes.
+
+## What this means for users today
+
+Run one sample per process. The contention is *within* a process, so
+independent samples scale linearly across processes: a 24-sample validation
+cohort took roughly ten hours as a serial loop and about thirty minutes as 24
+concurrent single-sample jobs on eight cores each. Do not reserve a large node
+for a single `dragon type` run; two cores and a few GB get the same throughput
+as sixty-four.

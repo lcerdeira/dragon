@@ -10,8 +10,12 @@ license:
   - Apache-2.0
 authors:
   - family-names: Cerdeira
-    given-names: Louise
+    given-names: "Louise T."
     orcid: "https://orcid.org/0000-0002-4495-2615"
+    affiliation: "London School of Hygiene & Tropical Medicine"
+  - family-names: Couto
+    given-names: Natacha
+    orcid: "https://orcid.org/0000-0002-9152-5464"
     affiliation: "London School of Hygiene & Tropical Medicine"
   - family-names: Holt
     given-names: "Kathryn E."

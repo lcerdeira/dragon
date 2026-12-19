@@ -7,9 +7,9 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19478347.svg)](https://doi.org/10.5281/zenodo.19478347)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.75+-orange.svg)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-163%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-293%20passing-brightgreen.svg)](#testing)
 
-Dragon aligns query sequences (genes, plasmids, long/short reads) against millions of prokaryotic genomes while using dramatically less disk and RAM than existing tools.
+Dragon aligns query sequences (genes, plasmids, long/short reads) against millions of prokaryotic genomes while using dramatically less disk and RAM than existing tools. It also performs **catalogue-driven resistance & lineage typing** ([`dragon type`](#resistance--lineage-typing-dragon-type)) — the engine behind Thundera.
 
 It exploits the redundancy among related genomes through:
 
@@ -113,6 +113,7 @@ Dragon detects GGCAT automatically. Without it, the built-in graph builder handl
 | --- | --- |
 | `dragon index` | Build a Dragon index from a directory of FASTA genomes |
 | `dragon search` | Align query sequences against an index (single or multi-shard) |
+| `dragon type` | Catalogue-driven resistance & lineage typing (the Thundera engine) |
 | `dragon info` | Print index metadata (genome count, k-mer size, on-disk size) |
 | `dragon download` | Download genomes (RefSeq, AllTheBacteria) or pre-built indices |
 | `dragon update` | Add new genomes as a lightweight overlay (no full rebuild) |
@@ -172,6 +173,52 @@ dragon search -i gtdb/b1 --shard gtdb/b2 ... -q gene.fa --preset cross-species
 - **BLAST6** — BLAST-tabular `outfmt 6`.
 - **summary** — per-species prevalence + identity distribution (surveillance-ready).
 - **gfa** — graph-context unitigs around each hit (for mobile-element analysis).
+
+## Resistance & lineage typing (`dragon type`)
+
+Dragon types an indexed collection for antimicrobial resistance and
+lineage/genotype in one alignment pass — the engine behind **Thundera**, the
+catalogue-driven typing tool. Instead of pre-building a probe per allele, the
+catalogue's **reference gene is the query**: a determinant like `gyrA S83L` is
+read directly from the alignment and, thanks to align-once, resolved once and
+reported across every genome that carries it. Adding a mutation is one line of
+HGVS in a TOML catalogue — no probe construction, no recompilation, any organism
+(bacteria and viruses).
+
+```bash
+dragon type -i my_index -c catalogues/mycobacterium_tuberculosis.toml -o result
+# result.typing.tsv  — per genome: lineage, resistant drugs, graded determinants
+# result.alleles.tsv — corpus-wide allele frequencies
+```
+
+Shipped catalogues (`catalogues/`): *M. tuberculosis* (WHO 2nd-ed., 2,375 rules +
+lineage barcode), *S.* Typhi (QRDR + GenoTyphi), SARS-CoV-2 (nirmatrelvir 3CLpro
++ Spike), *M. genitalium* (23S macrolide + parC/gyrA fluoroquinolone),
+*M. pneumoniae* (23S macrolide), and **AMRFinderPlus-derived** catalogues that
+report acquired resistance genes *and* the point mutations conferring
+resistance in one pass — what ResFinder and PointFinder do as separate tools
+(1,207 protein + 76 DNA mutations verified across 24 organisms). It reports resistance (WHO 5-tier grades, plus **uncatalogued**
+variants a fixed-panel tool cannot surface), lineage, and structural
+loss-of-function — from assemblies **or raw reads** (`dragon index --input-mode clinical`),
+with read input reproducing the same sample's assembly drug calls for 24 of 24
+paired CRyPTIC samples, so no assembly step is forced on you. `scripts/thundera_report.py` renders a clean clinician HTML report;
+`desktop/thundera_web.py` is a zero-dependency local web app in four languages
+(en, pt-br, es, fr) — pick a genome or reads, pick a catalogue, get a clean
+report; loopback only, so data stays on the machine.
+
+**Validated** against CRyPTIC (10,584 *M. tuberculosis*, on par with TB-Profiler),
+the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for
+95.9%), and SARS-CoV-2 VOC genomes. See [Typing](docs/user-guide/typing.md).
+
+**Runs on one core.** Typing that full CRyPTIC collection against the
+1,112-marker catalogue takes 5.2 h on a *single* core (93.6 GB peak); 500
+genomes of the same collection take 75 min on one core in **1.8 GB**. Threads help up to about 2.9x and no
+further: on a node with nothing else running, `-j 4` cuts a 500-genome run from
+3,196 s to 1,237 s (2.58x) and `-j 16` reaches 2.85x, after which it is flat.
+[Why it flattens is still open](docs/design/scaling-limit.md). Four is the
+default and the best value: 65% efficiency against 18% at sixteen. Four is the default. Independent
+samples scale across processes, so one sample per job remains the way to use a
+big machine.
 
 ## Cloud-native access (Zarr over S3)
 

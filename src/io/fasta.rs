@@ -196,15 +196,24 @@ fn list_fasta_files_recursive(dir: &Path, files: &mut Vec<std::path::PathBuf>) -
             let name = path.file_name()
                 .map(|n| n.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            let is_fasta = name.ends_with(".fa")
+            // Also accept FASTQ (.fq/.fastq, gzipped or not): the streaming
+            // parser handles both, so a directory of per-sample reads can be
+            // indexed directly — reads → coloured de Bruijn graph → typing, one
+            // engine, no external assembler (abundance filtering during graph
+            // construction removes read errors).
+            let is_seq = name.ends_with(".fa")
                 || name.ends_with(".fasta")
                 || name.ends_with(".fna")
                 || name.ends_with(".fsa")
+                || name.ends_with(".fq")
+                || name.ends_with(".fastq")
                 || name.ends_with(".fa.gz")
                 || name.ends_with(".fasta.gz")
                 || name.ends_with(".fna.gz")
-                || name.ends_with(".fsa.gz");
-            if is_fasta {
+                || name.ends_with(".fsa.gz")
+                || name.ends_with(".fq.gz")
+                || name.ends_with(".fastq.gz");
+            if is_seq {
                 files.push(path);
             }
         }
