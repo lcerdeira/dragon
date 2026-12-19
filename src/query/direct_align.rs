@@ -141,6 +141,7 @@ pub fn direct_align_candidates(
         if path_is_not_a_genome {
             let seeds: Vec<&crate::index::fm::SeedHit> = hit.seeds.iter().collect();
             if let Some(prep) = reads_prep(query, &seeds, unitigs) {
+                crate::instrument::alignment(prep.query_oriented.len(), prep.t.len());
                 if let Some(alignment) = wfa_run(&prep) {
                     records.push(wfa_project(
                         &alignment, &prep, query, query_name, hit, &genome_name,

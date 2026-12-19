@@ -606,14 +606,16 @@ pub fn search(
                 let c0 = crate::instrument::thread_cpu_time();
                 let r = process_one(q, cache_ref);
                 let cpu = crate::instrument::thread_cpu_time().saturating_sub(c0);
-                let (lookups, bitmaps) = crate::instrument::take();
+                let (lookups, colours, aligns, cells) = crate::instrument::take();
                 log::info!(
                     target: "phase",
-                    "[query] {:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
+                    "[query] {:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     t.elapsed().as_secs_f64(),
                     cpu.as_secs_f64(),
                     lookups,
-                    bitmaps,
+                    colours,
+                    aligns,
+                    cells,
                     q.seq.len(),
                     r.alignments.len(),
                     q.name

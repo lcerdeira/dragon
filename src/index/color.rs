@@ -91,6 +91,7 @@ pub struct ColorIndex {
 impl ColorIndex {
     /// Return the genome IDs that contain `unitig_id`.
     pub fn get_colors(&self, unitig_id: u32) -> Result<RoaringBitmap> {
+        crate::instrument::colour_lookup();
         match &self.inner {
             ColorIndexInner::V1 {
                 num_unitigs,
@@ -109,7 +110,7 @@ impl ColorIndex {
                 let end = u64::from_le_bytes(
                     self.data[offset_pos + 8..offset_pos + 16].try_into().unwrap(),
                 ) as usize;
-                crate::instrument::bitmap_read();
+                
                 let bm = RoaringBitmap::deserialize_from(
                     &self.data[*data_start + start..*data_start + end],
                 )?;
@@ -140,7 +141,7 @@ impl ColorIndex {
                     u32::from_le_bytes(self.data[op..op + 4].try_into().unwrap()) as usize;
                 let end =
                     u32::from_le_bytes(self.data[op + 4..op + 8].try_into().unwrap()) as usize;
-                crate::instrument::bitmap_read();
+                
                 let bm = RoaringBitmap::deserialize_from(
                     &self.data[*pool_data_start + start..*pool_data_start + end],
                 )?;

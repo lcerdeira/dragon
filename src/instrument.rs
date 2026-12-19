@@ -25,6 +25,8 @@ use std::cell::Cell;
 thread_local! {
     static FM_STEPS: Cell<u64> = const { Cell::new(0) };
     static BITMAPS: Cell<u64> = const { Cell::new(0) };
+    static ALIGNMENTS: Cell<u64> = const { Cell::new(0) };
+    static ALIGN_CELLS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// One index lookup: a bounded binary search over the suffix array.
@@ -40,17 +42,41 @@ pub fn index_lookup() {
     FM_STEPS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-/// One roaring bitmap deserialised from the colour index.
+/// One colour lookup: reading a unitig's genome set out of the colour index.
+///
+/// Counted at the public entry point rather than at the deserialisation inside
+/// it. A first attempt counted the inner `RoaringBitmap::deserialize_from`
+/// calls and recorded exactly zero over 1,112 queries, because the branch taken
+/// at run time does not go through them -- a counter in the wrong place reads as
+/// "this never happens", which is indistinguishable from a real absence until
+/// you check it against something else.
 #[inline(always)]
-pub fn bitmap_read() {
+pub fn colour_lookup() {
     BITMAPS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-/// Read and clear this thread's counters.
-pub fn take() -> (u64, u64) {
+/// One alignment, with the size of the matrix it implies.
+///
+/// Added after the first counter run: at one thread the per-query cost was
+/// 4.03 s of processor time against only 207 index lookups, i.e. 19 ms per
+/// lookup, which no binary search costs. The arithmetic ruled the index out and
+/// pointed here instead. `cells` is query length times reference length, the
+/// natural work unit for a wavefront alignment, and the quantity that must stay
+/// constant across thread counts if the threads are doing identical work.
+#[inline(always)]
+pub fn alignment(query_len: usize, ref_len: usize) {
+    ALIGNMENTS.with(|c| c.set(c.get().wrapping_add(1)));
+    ALIGN_CELLS.with(|c| c.set(c.get().wrapping_add((query_len as u64).saturating_mul(ref_len as u64))));
+}
+
+/// Read and clear this thread's counters: (index lookups, colour lookups,
+/// alignments, alignment cells).
+pub fn take() -> (u64, u64, u64, u64) {
     let f = FM_STEPS.with(|c| c.replace(0));
     let b = BITMAPS.with(|c| c.replace(0));
-    (f, b)
+    let a = ALIGNMENTS.with(|c| c.replace(0));
+    let k = ALIGN_CELLS.with(|c| c.replace(0));
+    (f, b, a, k)
 }
 
 /// This thread's processor time, as distinct from wall time.
@@ -97,9 +123,10 @@ mod tests {
     fn counters_are_per_thread_and_reset_on_take() {
         index_lookup();
         index_lookup();
-        bitmap_read();
-        assert_eq!(take(), (2, 1));
-        assert_eq!(take(), (0, 0), "take must clear");
+        colour_lookup();
+        alignment(100, 200);
+        assert_eq!(take(), (2, 1, 1, 20_000));
+        assert_eq!(take(), (0, 0, 0, 0), "take must clear");
 
         // A second thread must not see the first thread's counts: the whole
         // point is that counting cannot itself be a shared-state bottleneck.
@@ -110,8 +137,8 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(other, (1, 0));
-        assert_eq!(take(), (1, 0));
+        assert_eq!(other, (1, 0, 0, 0));
+        assert_eq!(take(), (1, 0, 0, 0));
     }
 
     #[test]
