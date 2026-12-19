@@ -14,6 +14,11 @@ same day: the measurement behind it was wall-clock time where it needed to be
 processor time, which made it algebraically the same quantity it was supposed to
 corroborate.
 
+Operation counters have since excluded one of the three branches: the index and
+colour layers perform identical work from one thread to eight, so redundant
+computation there is ruled out. The aligner, which is where the time actually
+is, remains uncounted pending a repeat run.
+
 ### The curve, on a node with no other jobs
 
 500 *M. tuberculosis* genomes, 1,112 markers, node-local index, all 192 logical
@@ -101,6 +106,56 @@ here:
    processor time counts stalled cycles and so cannot tell "more work" from "the
    same work waiting on memory". A constant operation count with rising
    per-query processor time is a stall. A rising count is redundant work.
+
+### The counters, first half: two of the three layers do constant work
+
+Run of 19 December 2026 (job 8202253), 1,112 typing queries, node c36, sixteen
+cores of ninety-six, **twenty-two other jobs resident**, three and a half hours.
+
+| `-j` | wall | speedup | CPU per query | index lookups | colour lookups |
+|---|---|---|---|---|---|
+| 1 | 3,979.2 s | 1.00x | 3.5501 s | 230,674 | 39,021 |
+| 2 | 2,841.6 s | 1.40x | 4.6950 s | 230,674 | 39,021 |
+| 4 | 2,042.8 s | 1.95x | 5.4221 s | 230,674 | 39,021 |
+| 8 | 2,320.1 s | 1.72x | 8.1161 s | 230,674 | 39,021 |
+
+**What this establishes.** The operation counts are identical bit for bit at
+every thread count: 207.4 index lookups and 35.1 colour lookups per query,
+unchanged from one thread to eight. An operation count is a property of the
+computation, not of the machine it ran on, so this result survives the
+twenty-two neighbours entirely. The index and colour layers do not recompute,
+retry, or duplicate work per thread. Of the three live explanations, *redundant
+computation in those two layers* is now excluded by measurement rather than by
+argument. It is the first finding in this investigation that is not a timing
+artefact.
+
+**What it does not establish, and why the sweep is being repeated.** The
+alignment counter read **zero** at every thread count, which is a counter fault,
+not an absence: it sat on one of `wfa_run`'s three call sites instead of on
+`wfa_run` itself. That is the same error as the colour counter two runs earlier
+— counting where a function is called rather than where it is entered — and a
+counter in the wrong place reads exactly like work that never happens.
+
+This matters because the unmeasured layer is the expensive one. At one thread,
+3.5501 s of processor time against 207.4 index lookups is **17 ms per lookup**,
+which no bounded binary search over a suffix array costs. The time is in the
+aligner, and the aligner is precisely what went uncounted.
+
+**The processor-time column is also confounded**, and should not be read as
+evidence on its own. The four points ran sequentially over three and a half
+hours on a node shared with twenty-two other jobs, so neighbour load differed
+between the first point and the last; processor time counts stalled cycles,
+which neighbours inflate. The job's own wall curve shows the contention plainly
+— 1.72x at eight threads here against 2.71x on the clean node — so the rise from
+3.55 s to 8.12 s per query cannot be separated from the machine it was measured
+on.
+
+Job 8211508 repeats the sweep with the counter at the aligner's entry, verified
+before submission by a unit test that fails if it ever moves back to a call
+site. The decisive column is **alignment cells per query**: constant across
+thread counts means the threads perform identical work, and the remaining
+explanation is a stall or a scheduling effect; rising means they genuinely do
+more.
 
 ### Hardware, corrected
 
