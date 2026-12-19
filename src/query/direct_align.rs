@@ -141,7 +141,6 @@ pub fn direct_align_candidates(
         if path_is_not_a_genome {
             let seeds: Vec<&crate::index::fm::SeedHit> = hit.seeds.iter().collect();
             if let Some(prep) = reads_prep(query, &seeds, unitigs) {
-                crate::instrument::alignment(prep.query_oriented.len(), prep.t.len());
                 if let Some(alignment) = wfa_run(&prep) {
                     records.push(wfa_project(
                         &alignment, &prep, query, query_name, hit, &genome_name,
@@ -477,6 +476,10 @@ fn wfa_run(prep: &AlignPrep) -> Option<Alignment> {
     let q_str = std::str::from_utf8(&prep.query_oriented).ok()?;
     let t_str = std::str::from_utf8(&prep.t).ok()?;
     let pen = default_penalties();
+    // Counted here, at the function's own entry, and not at any of its three
+    // call sites: a counter on one call site reads exactly like work that
+    // never happens, which is how the first two counter runs were wasted.
+    crate::instrument::alignment(prep.query_oriented.len(), prep.t.len());
     let mut alignment = wavefront_align(q_str, t_str, &pen).ok()?;
     if pad_gap_fix_enabled() {
         let mut q = std::mem::take(&mut alignment.query_aligned).into_bytes();
@@ -1493,6 +1496,24 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn the_aligner_is_counted_where_the_work_happens() {
+        // Three counter sweeps on the cluster were wasted because the counter
+        // sat on one call site of an entry point with three, and a counter in
+        // the wrong place reads exactly like work that never happens. This
+        // test fails if the alignment counter ever leaves `wfa_run` again.
+        let _ = crate::instrument::take();
+        let prep = AlignPrep {
+            query_oriented: b"ACGTACGTACGTACGTACGT".to_vec(),
+            t: b"ACGTACGTACGTACGTACGT".to_vec(),
+            extract_window_start: 0,
+        };
+        wfa_run(&prep).expect("alignment");
+        let (_, _, alignments, cells) = crate::instrument::take();
+        assert_eq!(alignments, 1, "wfa_run ran but was not counted");
+        assert_eq!(cells, 400, "cells should be query_len x ref_len");
+    }
+
     fn terminal_pad_gaps_are_not_part_of_the_alignment() {
         // Exact match inside a window padded by 20 bp on each side.
         let t = format!("{LEFT}{GENE}{RIGHT}");
