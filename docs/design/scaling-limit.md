@@ -270,22 +270,41 @@ not waiting; which shared resource is being contended for is open.**
 
 ### Two loose ends from these runs, recorded rather than explained
 
-**Counts are reproducible within a job and not between machines.** The c34 run
-counted 26,333 alignments and 4,817,172,083 cells at every thread count; c26
-counted 26,262 and 4,815,833,296 at every thread count. Identical to the digit
-within each job, 0.27% apart between them, from the same binary, the same
-queries and scripts differing only in SLURM directives (verified by diff). Per
-run the computation is deterministic; across machines it is not, and the cause
-is not yet known. For a methods paper this needs chasing: it means a reported
-count is reproducible on a machine, not across machines.
+**Counts are reproducible within a job and not between jobs — and it is not the
+machine.** The c34 run counted 26,333 alignments and 4,817,172,083 cells at
+every thread count; c26 counted 26,262 and 4,815,833,296 at every thread count.
+Identical to the digit within each job, 0.27% apart between them, from the same
+binary and scripts differing only in SLURM directives (verified by diff).
+
+An earlier revision of this note filed that under machine-dependence. That was
+wrong, and the script says why: each job **builds its own index** from
+`find … | head -500` before entering the thread loop. One index per job is
+exactly the shape of the observation — one build shared by every thread count
+within a job, a fresh build between jobs. The genome selection is not the
+variable: `find` returns the same 500 paths in the same order on repeated
+invocations and the source directory has not changed since July 2026.
+
+That leaves the build itself. Dragon's `-j` for indexing is passed through to
+**GGCAT**, an external parallel assembler (`src/index/dbg.rs`), and both sweeps
+built with `-j 16` — so the question is not whether thread count changes the
+output but whether GGCAT is reproducible at a *fixed* thread count. Its
+documentation does not say. Job 8216476 builds the same 500 genomes four times
+in one job — twice at `-j 16`, twice at `-j 1` — and compares the indexes file
+by file.
+
+If the index is not reproducible, the consequence worth reporting is not the
+alignment count but whether any **call** changes: 71 alignments in 26,262 is an
+internal quantity, and what matters is whether a drug or lineage call moves with
+it. That is the follow-up, and it bears directly on what the validation figures
+mean.
 
 **Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
 c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
-of memory against 1,020 GB on c33, c34 and c36 — a different memory
-configuration, which is a candidate given everything above, but the two runs also
-used different builds, so the comparison establishes nothing on its own. The
-practical reading is narrower and safe: these absolute times are node-dependent,
-and only within-run comparisons should be quoted.
+of memory against 1,020 GB on c33, c34 and c36, which is a candidate given
+everything above — but the two runs used different builds *and*, per the item
+above, independently built indexes, so the comparison establishes nothing on its
+own. The practical reading is narrower and safe: these absolute times are
+node-dependent, and only within-run comparisons should be quoted.
 
 ### Hardware, corrected
 
