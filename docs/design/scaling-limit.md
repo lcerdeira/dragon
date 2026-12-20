@@ -288,9 +288,38 @@ That leaves the build itself. Dragon's `-j` for indexing is passed through to
 **GGCAT**, an external parallel assembler (`src/index/dbg.rs`), and both sweeps
 built with `-j 16` — so the question is not whether thread count changes the
 output but whether GGCAT is reproducible at a *fixed* thread count. Its
-documentation does not say. Job 8216476 builds the same 500 genomes four times
-in one job — twice at `-j 16`, twice at `-j 1` — and compares the indexes file
-by file.
+documentation does not say.
+
+**It is not reproducible, and not because of threads.** Job 8216476 built the
+same 500 genomes four times in one job, on one node, from one input list
+(md5 `7072c682…`, 500 files copied each time):
+
+| build | `-j` | index size | matches |
+|---|---|---|---|
+| A | 16 | 198,614,419 B | — |
+| B | 16 | 198,609,270 B | differs from A |
+| C | 1 | 198,581,053 B | differs from A |
+| D | 1 | 198,580,521 B | **differs from C** |
+
+Seven of ten index files differ between the two sixteen-thread builds, including
+GGCAT's own `unitigs.fa`, and six of ten differ between the two *single-thread*
+builds. A serial build repeated on the same machine with the same input does not
+reproduce itself, so this is not thread scheduling and `-j 1` is not a
+workaround. The thread count does shift the result systematically as well — both
+`-j 16` builds come out about 30 KB larger than both `-j 1` builds — but that is
+on top of run-to-run variation, not the cause of it.
+
+Since `unitigs.fa` is GGCAT's direct output, the non-reproducibility originates
+there rather than in Dragon's post-processing. Note also that Dragon hands GGCAT
+a temp directory under the *output* path (`src/index/dbg.rs`), so each build gets
+a different temp path; whether that is the lever is not yet known.
+
+Job 8216569 asks the two questions that follow. Whether it is the same unitig
+multiset in a different order or genuinely different unitigs — record count,
+total bases, and a hash of the sequences sorted with headers discarded, against
+the raw hash. And, the one that matters, whether any typing **call** moves: the
+catalogue typed against two independently built indexes, calls sorted and
+diffed.
 
 If the index is not reproducible, the consequence worth reporting is not the
 alignment count but whether any **call** changes: 71 alignments in 26,262 is an
