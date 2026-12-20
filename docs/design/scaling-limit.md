@@ -25,6 +25,16 @@ more slowly. What remains open is which shared resource they are contending for
 scheduler or the allocator. That distinction needs hardware counters, which this
 cluster does not provide, and it is not asserted here.
 
+A separate question opened by the same sweep is now closed. Index construction
+is **not byte-reproducible**: two builds from identical input differ. It *is*
+content-reproducible — both builds hold the same 9,404,196 canonical 31-mers,
+with none unique to either — and the difference is representational, 11.19% of
+unitigs written on the opposite strand plus six that take a different path
+through a k-mer-identical tangle. It reaches 0.0386% of marker-genome pairs, all
+in the 119–120 bp barcode class, and **no lineage, speciation or resistance call
+changed across 500 genomes**. See the section below for the margin, which is
+thinner than that summary sounds.
+
 ### The curve, on a node with no other jobs
 
 500 *M. tuberculosis* genomes, 1,112 markers, node-local index, all 192 logical
@@ -357,6 +367,88 @@ reverse complement) before hashing: a flip changes the sorted-sequence hash and
 leaves the canonical hash alone, while genuinely different sequences change
 both. The discriminator was tested on constructed inputs before the job was
 submitted.
+
+## The index is content-reproducible and not byte-reproducible (job 8216621)
+
+Two builds from the same 500 genomes on the same node, then the TB catalogue
+typed against each. This is the answer, and it is layered.
+
+**The graph is identical.** Both builds contain **9,404,196 distinct canonical
+31-mers, with zero present in only one of them.** As a de Bruijn graph the two
+indexes are the same object. Nothing is lost or gained between builds.
+
+**The representation differs, in two ways and only two.**
+
+| | A | B |
+|---|---|---|
+| unitigs | 211,007 | 211,007 |
+| bases | 15,734,406 | 15,734,406 |
+| identical as written | 187,388 (88.81%) | |
+| identical after canonicalising orientation | 211,001 (99.997%) | |
+
+So **11.19% of unitigs differ only in which strand they were written on** —
+GGCAT emits a unitig forward in one build and reverse-complemented in the
+other. That accounts for almost the whole difference, and it explains why
+record count and total bases were conserved to the digit: a flip changes
+neither.
+
+The residue is **six unitigs** (lengths 329, 408, 783, 1,177, 1,311, 2,540 —
+the same six lengths on both sides). They are not flips and not rotations, and
+as strings they mismatch at about 75% of positions. But **every one of their
+31-mers is shared, pairwise and exactly**: 299/299, 378/378, 753/753,
+1,147/1,147, 1,281/1,281, 2,510/2,510. They are alternative Eulerian paths
+through k-mer-identical subgraphs — the same content, traversed in a different
+order through a tangle.
+
+**What reaches the output.** Of 549,200 marker-genome pairs, **212 move
+(0.0386%)**, concentrated on 15 of the 1,112 markers, and 185 of the 212 on
+`tbbc_0327` alone. Every mover is in the 119–120 bp lineage-barcode class; no
+gene or promoter marker moved. Since barcodes are 97% of the catalogue, "no
+gene marker moved" is weak on its own at the marker level — but gene markers
+are 2.8% of the *pairs*, so roughly six would be expected under a uniform rate
+and none was seen. The mechanism argues the same way: a 119 bp marker spans 89
+of the 31-mers and a median gene marker 645, so a gene has far more seeds to
+survive a change in how the locus is laid out across unitigs.
+
+**No call moved.** Across all 500 genomes, `lineage`, `speciation`,
+`resistant_drugs`, `resistance_calls` and `not_assessed` are identical, and
+`outA.alleles.tsv` and `outB.alleles.tsv` are **byte-identical**. Only
+`markers_typed` differs, for 197 of 500 genomes.
+
+### Why the calls held, and why that is not a guarantee
+
+A `[[barcode]]` rule fires on an *alt base at a given position* in the marker,
+not on the marker being typed at all. Appearing in `markers_typed` means the
+locus aligned well enough to be inspected; the call still needs the variant.
+`tbbc_0327`, the 185-genome mover, serves `lineage5.1.4`, and this panel is
+403 lineage-4, 66 lineage-2, 28 lineage-3 and 3 lineage-1 genomes — no
+lineage-5 at all. For most of the rest the moving marker serves a genotype the
+genome does not belong to.
+
+One case is not like that. **`SAMEA104362102.fa` is called `lineage4.4.1.1` in
+both builds, and `tbbc_0226` — which serves `lineage4.4.1.1.1`, the direct
+child of its own call — was typed in build B and not in build A.** The call
+held because the genome carries the reference base at that position. Had it
+carried the alt, build B would have refined the call to `lineage4.4.1.1.1` and
+build A would not: two builds of the same index, same input, different reported
+lineage. The mechanism is live in this cohort; it just did not fire.
+
+So the correct statement is the narrow one. **Across these 500 genomes no call
+changed, which was measured rather than assumed; and the margin by which it did
+not change is one base in one genome.** Deeper barcodes — the ones that refine
+a call rather than establish it — are the exposure, and a panel of lineages
+whose refining barcodes sit in that 0.04% would test it. This one did not.
+
+### The lever, now that the cause is known
+
+The non-reproducibility is **representational, not informational**, and the
+larger half of it is pure strand choice. Canonicalising unitig orientation when
+the index is written — store the lexicographic minimum of the sequence and its
+reverse complement — removes 11.19% of 211,007 differing records at a stroke
+and leaves only the six path-order unitigs. That is a far more direct fix than
+the GGCAT temp-path lead recorded above, and it makes the index byte-comparable
+between builds, which is what a reproducibility statement needs. Not yet
+implemented.
 
 **Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
 c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
