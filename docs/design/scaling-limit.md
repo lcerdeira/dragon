@@ -327,6 +327,37 @@ internal quantity, and what matters is whether a drug or lineage call moves with
 it. That is the follow-up, and it bears directly on what the validation figures
 mean.
 
+**Errata: job 8216569 answered neither question.** Its log ends with `CALLS
+IDENTICAL`, and that line is worthless. `dragon type -o PREFIX` writes
+`PREFIX.typing.tsv` and `PREFIX.alleles.tsv` (`src/main.rs`); the comparison
+listed and read the bare prefix, which is neither a file nor a directory. Two
+empty files compared equal and the script said so. The typing itself ran for
+2,034 s and 1,972 s and exited cleanly — the work happened, the instrument was
+pointed somewhere else.
+
+That is the third time in this investigation that a measurement was placed
+where the work does not appear: the colour counter on `deserialize_from`
+instead of `get_colors`, the alignment counter on one call site of an entry
+point with three, and now an output path that never existed. It is the same
+family as the thread flag that never reached the pool, one section up. The
+pattern is specific enough to name: **an instrument in the wrong place is
+indistinguishable from work that never happened**, and both read as a clean,
+quiet, reassuring result. Job 8216621 is
+the rerun, and it asserts that each output file exists and has data lines
+*before* it compares anything — a missing or empty output is a failure there,
+never a match.
+
+What 8216569 did establish, from the part of it that was pointed correctly: the
+two builds produced **211,007 unitigs and 15,734,406 bases each, identical to
+the digit**, with different raw hashes *and* different sorted-sequence hashes.
+Same count, same total bases, different sequences is the signature of a
+reverse-complement flip, not of a different graph. 8216621 separates the two by
+canonicalising each unitig (the lexicographic minimum of the sequence and its
+reverse complement) before hashing: a flip changes the sorted-sequence hash and
+leaves the canonical hash alone, while genuinely different sequences change
+both. The discriminator was tested on constructed inputs before the job was
+submitted.
+
 **Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
 c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
 of memory against 1,020 GB on c33, c34 and c36, which is a candidate given
