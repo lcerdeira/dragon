@@ -439,16 +439,45 @@ not change is one base in one genome.** Deeper barcodes — the ones that refine
 a call rather than establish it — are the exposure, and a panel of lineages
 whose refining barcodes sit in that 0.04% would test it. This one did not.
 
-### The lever, now that the cause is known
+### The lever that was proposed, and the control that withdrew it
 
-The non-reproducibility is **representational, not informational**, and the
-larger half of it is pure strand choice. Canonicalising unitig orientation when
-the index is written — store the lexicographic minimum of the sequence and its
-reverse complement — removes 11.19% of 211,007 differing records at a stroke
-and leaves only the six path-order unitigs. That is a far more direct fix than
-the GGCAT temp-path lead recorded above, and it makes the index byte-comparable
-between builds, which is what a reproducibility statement needs. Not yet
-implemented.
+The proposal was to canonicalise unitig orientation when the index is written —
+store the lexicographic minimum of the sequence and its reverse complement —
+since that collapses 211,001 of 211,007 records to matching and makes the index
+byte-comparable between builds. **The control says that would be mostly
+cosmetic, and it was not run before the proposal was made.**
+
+For each of the 15 markers that moved, and for 120 randomly sampled barcode
+markers that did not, the unitigs carrying the marker's 31-mers were classified
+as same-as-written, strand-flipped, or path-divergent. The two framings
+disagree:
+
+- **By marker**, flipped contact is enriched in the movers: 13/15 against 60/120
+  of the controls, Fisher one-sided *p* = 0.0061. The movers span a median of
+  **one** unitig against three for the controls, so the enrichment survives that
+  confound in the conservative direction.
+- **By marker-genome pair**, 191 of the 212 moving pairs (**90.1%**) sit on
+  markers whose carrier unitigs are **byte-identical as written in both
+  builds**. `tbbc_0327`, 185 pairs on its own, is carried by three unitigs of
+  identical length (37, 61, 135 bp), identical as written, at different file
+  positions.
+
+So canonicalising orientation would make the file hashes agree while leaving
+roughly nine tenths of the behavioural difference in place — a reproducibility
+claim backed by a hash that no longer tracks the behaviour, which is worse than
+the present state where the hash at least reveals that something moves. None of
+the six path-divergent unitigs carries any moving marker either.
+
+Two further differences, not previously recorded, are the remaining suspects.
+**Order**: only 2.95% of file positions hold the same canonical sequence, so the
+file is close to a full reshuffle. **Colour assignment**: the first unitig of
+each build is the same sequence at the same length but is annotated with
+different colour IDs (`C:1c:8` against `C:18:8`), so genome-to-colour numbering
+is ordered differently between builds. Both change together, and **neither has
+been shown to cause the 191 pairs** — what has been shown is only that
+orientation does not. Distinguishing order from colour assignment is the next
+experiment, and no index change should be made before it. This section's earlier
+recommendation is withdrawn.
 
 **Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
 c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
