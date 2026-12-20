@@ -215,10 +215,14 @@ the Typhoid Genomics Consortium (12,845 *S.* Typhi, matches Mykrobe lineage for
 genomes of the same collection take 75 min on one core in **1.8 GB**. Threads help up to about 2.9x and no
 further: on a node with nothing else running, `-j 4` cuts a 500-genome run from
 3,196 s to 1,237 s (2.58x) and `-j 16` reaches 2.85x, after which it is flat.
-[Why it flattens is still open](docs/design/scaling-limit.md). Four is the
-default and the best value: 65% efficiency against 18% at sixteen. Four is the default. Independent
-samples scale across processes, so one sample per job remains the way to use a
-big machine.
+Operation counters on an idle machine show the query loop performing an
+identical set of operations at sixteen threads and at one — index lookups,
+colour lookups and all 4.82 billion alignment cells, identical to the digit —
+while processor time per query rises 1.63x. The threads are therefore neither
+doing extra work nor sitting idle; [which shared resource they contend for is
+still open](docs/design/scaling-limit.md). Four is the default and the best
+value: 65% efficiency against 18% at sixteen. Independent samples scale across
+processes, so one sample per job remains the way to use a big machine.
 
 ## Cloud-native access (Zarr over S3)
 

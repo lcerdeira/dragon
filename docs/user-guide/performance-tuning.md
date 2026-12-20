@@ -80,14 +80,24 @@ buys 2.85x at 18%. More threads do not *hurt* — an earlier version of this pag
 said `-j 16` was slower than `-j 4`, which was an artefact of sharing a node,
 not a property of Dragon.
 
-Why it stops is not established. Load imbalance is excluded — the slowest single
-query is 0.3% of the run and the ten slowest under 2%, so the work divides
-almost ideally — and so are setup and filesystem I/O. Whether the remaining
-cause is a serial section, work that grows under concurrency, or threads
-stalling on memory while doing identical work, no measurement so far
-distinguishes; an earlier version of this page asserted the second and was
-wrong. See [the scaling note](../design/scaling-limit.md) for what each
-candidate would take to confirm.
+Why it stops is narrowed but not settled. Load imbalance is excluded — the
+slowest single query is 0.3% of the run and the ten slowest under 2%, so the
+work divides almost ideally — and so are setup and filesystem I/O.
+
+Operation counters on an idle node exclude two more candidates. Dragon performs
+an *identical* set of operations at sixteen threads and at one: 230,674 index
+lookups, 39,021 colour lookups, 26,262 alignments and 4,815,833,296 alignment
+cells, the same to the digit at every thread count. So it is not doing extra
+work under concurrency — an earlier version of this page asserted that and was
+wrong. Nor are the threads idle: processor time per query *rises* 1.63x over the
+same range, which is the opposite of what threads waiting their turn would show.
+
+What is left is that the threads are on core, performing the same operations,
+and each takes longer. Whether they are stalling on the memory hierarchy or
+spin-waiting on a shared software resource is not distinguished — both burn
+processor time without performing counted operations — and separating them needs
+hardware counters this cluster does not offer. See [the scaling
+note](../design/scaling-limit.md) for the full elimination.
 
 **Measuring this yourself:** ask for the whole node (`--exclusive` under SLURM).
 Three runs of this identical workload gave 2.20x, 3.35x and 2.58x at four

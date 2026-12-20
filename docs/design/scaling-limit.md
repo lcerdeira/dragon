@@ -14,12 +14,16 @@ same day: the measurement behind it was wall-clock time where it needed to be
 processor time, which made it algebraically the same quantity it was supposed to
 corroborate.
 
-Operation counters have since excluded one of the three branches outright: every
-counted quantity — index lookups, colour lookups, alignments, and the 4.82
-billion alignment cells that dominate the cost — is identical to the digit from
-one thread to eight. The work does not grow under concurrency. What is left is a
-stall or a serial section, and the evidence leans to a stall; an exclusive-node
-repeat is running before that is asserted.
+Operation counters on an idle machine have since eliminated two of the three
+branches. Every counted quantity — index lookups, colour lookups, alignments and
+the 4.82 billion alignment cells that dominate the cost — is identical to the
+digit from one thread to sixteen, so the work does not grow under concurrency.
+Processor time per query rises 1.63x over the same range, so the threads are not
+idle or descheduled either: they are on core, performing identical operations
+more slowly. What remains open is which shared resource they are contending for
+— the memory hierarchy, or a spin-waiting software resource such as the
+scheduler or the allocator. That distinction needs hardware counters, which this
+cluster does not provide, and it is not asserted here.
 
 ### The curve, on a node with no other jobs
 
@@ -207,6 +211,81 @@ mechanism rather than as the reading most consistent with the evidence.
 Until it returns, the claim this record supports is the negative one, and it is
 a strong one: Dragon's query loop performs identical work at one thread and at
 eight, so nothing about the plateau is explained by redundant computation.
+
+### The counters on a clean machine: what is now settled, and what is not
+
+Run of 19-20 December 2026 (job 8211637), the same 1,112 typing queries, node
+c26, **all 192 logical CPUs allocated, zero other jobs**, three hours fifty-one.
+This is the run the processor-time column needed.
+
+| `-j` | wall | speedup | efficiency | CPU per query | alignments | alignment cells |
+|---|---|---|---|---|---|---|
+| 1 | 4,398.1 s | 1.00x | 100% | 3.9405 s | 26,262 | 4,815,833,296 |
+| 2 | 3,014.2 s | 1.46x | 73% | 5.1010 s | 26,262 | 4,815,833,296 |
+| 4 | 1,960.7 s | 2.24x | 56% | 5.6767 s | 26,262 | 4,815,833,296 |
+| 8 | 1,902.9 s | 2.31x | 29% | 6.3741 s | 26,262 | 4,815,833,296 |
+| 16 | 1,852.9 s | 2.37x | 15% | 6.4346 s | 26,262 | 4,815,833,296 |
+
+Index lookups (230,674) and colour lookups (39,021) are likewise identical at all
+five thread counts.
+
+**Two of the three candidates are now eliminated by measurement.**
+
+*Work that grows under concurrency* is excluded: every counted quantity is
+identical to the digit across five thread counts on a machine with no other
+tenant, the 4.82 billion alignment cells included. The query loop performs the
+same operations at sixteen threads as at one.
+
+*Threads idle or descheduled* is excluded: processor time per query **rises**,
+3.9405 s to 6.4346 s, a factor of 1.63. A serial section in the sense of threads
+waiting their turn would show processor time flat while wall time rose. It does
+the opposite. The threads are on core, and they are accruing processor time
+while performing a bit-identical set of operations.
+
+It saturates, too: between eight and sixteen threads processor time per query
+moves 0.9% (6.3741 s to 6.4346 s) and wall time 2.6%. Whatever is being
+contended for is already fully contended at eight.
+
+**What is still not distinguished, and must not be asserted.** "On core but not
+making progress" covers two different mechanisms, and this measurement does not
+separate them:
+
+1. Stalls in the memory hierarchy — bandwidth, cache capacity, cross-socket
+   placement. Processor time accrues while the core waits on data.
+2. Spin-waiting on a shared software resource. Rayon's work-stealing scheduler
+   spins before yielding, and allocator contention spins. Both burn processor
+   time without performing counted operations, and both look exactly like a
+   memory stall in this instrument.
+
+The one piece of evidence bearing on the second is weak and negative: replacing
+the allocator with mimalloc made the plateau *worse*, 15-17% slower at two
+threads and above. That argues against allocator contention, but it was measured
+before the thread-pool defect was found, so both binaries ran at the same
+effective thread count, and it does not settle the question.
+
+Separating these needs hardware performance counters — stalled cycles against
+retired instructions — and `perf` is not available on this cluster. Until then
+the record says: **the work is identical and the extra time is spent executing,
+not waiting; which shared resource is being contended for is open.**
+
+### Two loose ends from these runs, recorded rather than explained
+
+**Counts are reproducible within a job and not between machines.** The c34 run
+counted 26,333 alignments and 4,817,172,083 cells at every thread count; c26
+counted 26,262 and 4,815,833,296 at every thread count. Identical to the digit
+within each job, 0.27% apart between them, from the same binary, the same
+queries and scripts differing only in SLURM directives (verified by diff). Per
+run the computation is deterministic; across machines it is not, and the cause
+is not yet known. For a methods paper this needs chasing: it means a reported
+count is reproducible on a machine, not across machines.
+
+**Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
+c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
+of memory against 1,020 GB on c33, c34 and c36 — a different memory
+configuration, which is a candidate given everything above, but the two runs also
+used different builds, so the comparison establishes nothing on its own. The
+practical reading is narrower and safe: these absolute times are node-dependent,
+and only within-run comparisons should be quoted.
 
 ### Hardware, corrected
 
