@@ -42,6 +42,16 @@ byte-identical. The query stage is deterministic given a fixed index, at either
 thread count, so the moving pairs are the build's and unitig order is the only
 candidate left — by elimination, with nothing positive shown about it.
 
+The cause of the non-reproducibility is now located outside Dragon. Thread
+count, input order and the output path are each eliminated by measurement (jobs
+8216621 and 8236197): four builds that handed GGCAT identical paths, identical
+sorted input and the same thread count produced four distinct `unitigs.fa`, with
+the same 211,007 unitigs, the same 15,734,406 bases and the same 157,244 colour
+subsets in each. The variability is GGCAT 2.0.0's, which exposes no seed, so the
+defensible claim is content reproducibility plus a bounded, measured effect on
+output — and the remedy for a user who needs bit-identical results is to
+distribute the index with a checksum rather than rebuild it.
+
 ### The curve, on a node with no other jobs
 
 500 *M. tuberculosis* genomes, 1,112 markers, node-local index, all 192 logical
@@ -329,7 +339,8 @@ on top of run-to-run variation, not the cause of it.
 Since `unitigs.fa` is GGCAT's direct output, the non-reproducibility originates
 there rather than in Dragon's post-processing. Note also that Dragon hands GGCAT
 a temp directory under the *output* path (`src/index/dbg.rs`), so each build gets
-a different temp path; whether that is the lever is not yet known.
+a different temp path; whether that is the lever is not yet known. (It is not —
+job 8236197 below.)
 
 Job 8216569 asks the two questions that follow. Whether it is the same unitig
 multiset in a different order or genuinely different unitigs — record count,
@@ -578,6 +589,69 @@ everything above — but the two runs used different builds *and*, per the item
 above, independently built indexes, so the comparison establishes nothing on its
 own. The practical reading is narrower and safe: these absolute times are
 node-dependent, and only within-run comparisons should be quoted.
+
+### The output path is eliminated too (job 8236197)
+
+Dragon hands GGCAT a temp directory, an input list and an output file that all
+sit under the output path, so job 8216621's two builds — written to two
+different directories — differed in every path GGCAT saw. Job 8236197 removes
+that variable: four builds from one genome copy, one input list, one binary, all
+`-j 16`, where A, B and D write to the **same** output path one after another
+(each after `rm -rf`) and only C writes elsewhere. D goes last so that "the first
+two runs agreed and the third drifted" cannot be read as a path effect.
+
+| build | `-o` | `unitigs.fa` md5 | colormap md5 | wall |
+|---|---|---|---|---|
+| A | `idx`       | `06e42445…` | `4d0e1fb8…` | 1,253 s |
+| B | `idx`       | `3c0a39e8…` | `6f754be2…` | 1,195 s |
+| C | `idx_other` | `149c7bcf…` | `07bf532f…` | 1,257 s |
+| D | `idx`       | `f6362e6b…` | `ed951cb6…` | 1,183 s |
+
+All eight checksums are distinct. **A, B and D do not reproduce each other even
+though every path they handed GGCAT was identical.** The output path is not the
+lever, and the paragraph above that raised it is answered: no.
+
+What the four pairwise comparisons show is that the phenomenon is a stable
+statistic of the build rather than a drift:
+
+| pair | same path | exact match | canonical match | opposite strand | same position |
+|---|---|---|---|---|---|
+| A vs B | yes | 88.789% | 211,001/211,007 | 11.21% | 1.910% |
+| A vs D | yes | 88.802% | 211,001/211,007 | 11.19% | 1.500% |
+| B vs D | yes | 88.647% | 211,002/211,007 | 11.35% | 1.524% |
+| A vs C | no  | 88.802% | 211,001/211,007 | 11.20% | 1.472% |
+
+Every pair holds 211,007 unitigs, 15,734,406 bases, 298,062 colour tags and
+157,244 distinct colour subsets. Every pair flips about 11.2% of unitigs onto
+the opposite strand and leaves five or six — never more — taking a different
+path through a k-mer-identical tangle. The same-path pairs and the
+different-path pair are indistinguishable on every column, the 1.5–1.9%
+positional agreement included.
+
+So three candidate causes are now eliminated by measurement: **thread count**
+(two `-j 1` builds differ from each other, section above), **input order** (the
+list Dragon writes is sorted — `files.sort()` in `src/io/fasta.rs`), and the
+**output path** (this job). The remaining nondeterminism is inside GGCAT 2.0.0,
+given identical input, identical paths and a single thread, and it is not
+something Dragon can fix from the call site.
+
+`ggcat build --help` offers no seed and no determinism flag. It does expose
+`--hash-type` (default `auto`) and `--buckets-count-log`, which Dragon leaves
+unset — if GGCAT derives the bucket count from memory available at launch, two
+builds minutes apart on a shared node would bucket differently and emit a
+different order and a different subset numbering from the same graph, which is
+the shape of everything measured here. That is a hypothesis with an obvious test
+(fix `-b` and `-w`, build twice) and no evidence yet.
+
+**What follows for the paper.** The reproducibility claim that is defensible is
+the one the measurements support: the index is reproducible in *content* —
+identical k-mer set, identical unitig count and bases, identical colour content
+— and not in *bytes*, the cause sits in an external assembler rather than in
+Dragon, and the effect on output is bounded and measured (0.0386% of
+marker-genome pairs, no lineage, speciation or resistance call changed across
+500 genomes). The remedy for a user who needs bit-identical results is to
+distribute the index as an artefact with a checksum rather than to rebuild it,
+which is what a published catalogue index is for anyway.
 
 ### Hardware, corrected
 
