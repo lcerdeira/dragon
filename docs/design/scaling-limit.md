@@ -468,16 +468,53 @@ claim backed by a hash that no longer tracks the behaviour, which is worse than
 the present state where the hash at least reveals that something moves. None of
 the six path-divergent unitigs carries any moving marker either.
 
-Two further differences, not previously recorded, are the remaining suspects.
-**Order**: only 2.95% of file positions hold the same canonical sequence, so the
-file is close to a full reshuffle. **Colour assignment**: the first unitig of
-each build is the same sequence at the same length but is annotated with
-different colour IDs (`C:1c:8` against `C:18:8`), so genome-to-colour numbering
-is ordered differently between builds. Both change together, and **neither has
-been shown to cause the 191 pairs** — what has been shown is only that
-orientation does not. Distinguishing order from colour assignment is the next
-experiment, and no index change should be made before it. This section's earlier
-recommendation is withdrawn.
+This section's earlier recommendation is withdrawn.
+
+### Colour is not the other suspect: errata, and the separation
+
+Two further differences were recorded as the remaining suspects, order and
+colour assignment. **The colour half of that was my misreading of a header.**
+The `C:<hex>:<count>` tags are *subset indices* — `u32` indices into the table
+of distinct colour subsets, range `[0, subsets_count)` — and not genome
+identifiers; `src/index/ggcat_colors.rs` says so in its own module
+documentation, citing GGCAT's source. `C:1c:8` against `C:18:8` is therefore not
+"genome-to-colour numbering ordered differently". Dragon does not parse these
+tags at all: colours come from the binary colormap (`unitigs.colors.dat`) via
+`build_color_drgn_direct`.
+
+Measured, rather than inferred from the doc comment. Both builds hold exactly
+157,244 distinct subset IDs. Of the 211,001 unitigs matched 1:1 by canonical
+sequence, only 1.3% carry the same subset IDs — but the renumbering is a **pure
+bijection**:
+
+- A map derived only from the 182,789 unitigs carrying exactly one subset (where
+  the correspondence is unambiguous) gives **51,757 ID correspondences, zero
+  conflicts, injective**.
+- Applied to the multi-subset unitigs it covers, it reproduces their subset sets
+  exactly: **1,335 consistent, 0 inconsistent**.
+- Every matched unitig carries the identical multiset of counts: 211,001 of
+  211,001, **100.000%**.
+
+So colour *content* is unchanged between builds and only the numbering is
+permuted. **Colour is eliminated.** The three carriers of `tbbc_0327` carry the
+same colour subsets as well as being byte-identical as written; they differ only
+in where they sit in the file.
+
+That leaves **unitig order** — and it survives by elimination, which is the
+reasoning that produced three wrong answers earlier in this document. Nothing
+positive has been shown about order. Removing candidate caps cannot be the test,
+because the runs already had them off (`--max-target-seqs 0`, and
+`candidate_target: Some(u64::MAX)` on the typing path).
+
+### The control that should have come first (job 8235891)
+
+Every comparison so far attributed the difference to the *build*, which assumes
+the query stage is deterministic given a fixed index — never tested. Job 8235891
+builds **one** index and types against it three times: twice at `-j 16` with
+byte-identical invocations, once at `-j 1`. If the two identical runs differ, the
+build-reproducibility framing is misdirected and the 212 moving pairs were never
+evidence about the index at all. No change to the index code before that reads
+out.
 
 **Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
 c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
