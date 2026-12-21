@@ -35,6 +35,13 @@ in the 119–120 bp barcode class, and **no lineage, speciation or resistance ca
 changed across 500 genomes**. See the section below for the margin, which is
 thinner than that summary sounds.
 
+That difference does belong to the build. The control that should have come
+first has now run (job 8235891): one index, three typings, two of them at `-j 16`
+with byte-identical invocations and one at `-j 1`, and all three outputs are
+byte-identical. The query stage is deterministic given a fixed index, at either
+thread count, so the moving pairs are the build's and unitig order is the only
+candidate left — by elimination, with nothing positive shown about it.
+
 ### The curve, on a node with no other jobs
 
 500 *M. tuberculosis* genomes, 1,112 markers, node-local index, all 192 logical
@@ -515,6 +522,54 @@ byte-identical invocations, once at `-j 1`. If the two identical runs differ, th
 build-reproducibility framing is misdirected and the 212 moving pairs were never
 evidence about the index at all. No change to the index code before that reads
 out.
+
+**It read out clean, and with no margin.** On c34, 16 CPUs allocated (shared
+node, 100 GB), one index built in 1,227 s and typed three times against it:
+2,788 s at `-j 16`, 2,850 s at the same `-j 16` with a byte-identical
+invocation, 4,147 s at `-j 1`. All three `*.typing.tsv` are **byte-identical**
+— one md5, `03d19cbe11821b05af72fa1cb656e70c`, for the three of them — and so
+are the three allele tables, at `f2d40c5c215832f835c0baaff5e9e8b3`, which is the
+same md5 both builds of job 8216621 produced. The column comparison agrees:
+0 of 500 genomes differ in `lineage`, `speciation`, `resistant_drugs`,
+`resistance_calls`, `markers_typed` or `not_assessed`, and 0 of 549,000
+marker-genome pairs move, in both R1-vs-R2 and R1-vs-R3. The tables are not
+trivially small: 500 genomes, 1,098 markers typed per genome on average
+(947 to 1,112), 533,683 of the 549,000 pairs on barcode markers.
+
+Three things follow.
+
+*The build framing survives.* The query stage is deterministic given a fixed
+index — over these three runs, at two different thread counts — so the 212
+moving pairs of job 8216621 are a property of the build and not of the search.
+Nothing above needs retracting on that account.
+
+*Wall time and output variance are different quantities.* Two invocations that
+differ in no byte of their arguments, against the same index on the same node,
+differ by 2.2% in wall time and by nothing at all in output. Run-to-run timing
+noise was never evidence about reproducibility, in either direction.
+
+*Unitig order still survives only by elimination.* Colour content is unchanged
+(the section above), the graph is identical, the query is deterministic — so
+order is what is left, and nothing positive has been shown about it. That is the
+same shape of reasoning that produced three wrong answers in this document
+already, and it is recorded here as a candidate, not a finding.
+
+**A thread-scaling figure comes out of it, as a side effect.** R1/R2 against R3
+is the first `-j 1` against `-j 16` pair on the same node, the same index and
+the same 500 genomes: 2,819 s mean at sixteen threads against 4,147 s at one, a
+speedup of **1.47x** and a parallel efficiency of **9.2%**. It is one run at one
+thread, and it carries two confounds the clean-node sweep does not: the
+allocation was 16 CPUs rather than the whole node, so sixteen worker threads had
+no slack for the main thread or for rayon's spinning, and it was not exclusive,
+so neighbours are not excluded. Both show in the absolute numbers — against the
+clean-node sweep the one-thread run is 1.30x slower (4,147 s against 3,195.9 s)
+while the sixteen-thread run is 2.51x slower (2,819 s against 1,122.3 s), which
+is the direction contention predicts but is not an experiment that was designed
+to measure it. So it does not replace the clean-node sweep; what it does is put
+the plateau on the real workload rather than on the abstract one, with the index
+and the input held fixed by construction. No serial fraction is fitted from it: per
+the identity `N/S_N = 1 + (N-1)f`, a single point admits a value of f but says
+nothing about whether the shortfall is serialisation, stall or redundant work.
 
 **Clean-node wall times differ by node.** Single-thread time was 3,195.9 s on
 c33 and 4,398.1 s on c26 for identical work, both exclusive. c26 carries 764 GB
