@@ -217,6 +217,8 @@ pub fn graph_dp_align(
         return None;
     }
 
+    crate::instrument::alignment(query.len(), ref_seq.len());
+
     let q_len = query.len();
     let r_len = ref_seq.len();
 

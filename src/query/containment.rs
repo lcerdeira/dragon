@@ -121,6 +121,13 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     max_seed_freq: usize,
     kmer_cache: Option<&KmerCache>,
     cross_species: bool,
+    // Soft cap on the greedy candidate set. `None` uses the default; pass a
+    // large value (or the collection size) when every carrier must be
+    // considered — see the note at the cap itself.
+    candidate_target: Option<u64>,
+    // True when the index was built from reads. The per-genome seed cap below
+    // then has to be lifted — see the note at the cap.
+    reads_derived: bool,
 ) -> Vec<ContainmentHit> {
     if query.len() < kmer_size {
         return Vec::new();
@@ -460,7 +467,18 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     // coverage. 8000 captures all carriers of a per-species panel gene with
     // margin while staying bounded (the AND with each unitig's colours keeps
     // per-k-mer work proportional to this, not to the whole collection).
-    const CANDIDATE_TARGET: u64 = 8000;
+    //
+    // ⚠️ This cap loses carriers BIASED BY GENOTYPE at population scale. The
+    // greedy set fills from the most-specific unitigs; for a core gene in a
+    // collection larger than the cap it fills with wild-type carriers, and
+    // genomes carrying a *variant* unitig at the locus are never added. On
+    // 12,845 S. Typhi genomes this dropped the parC marker for 801 of the 818
+    // genomes carrying parC S80I (98%) — i.e. it preferentially discarded
+    // exactly the resistant genomes. Callers that must see every carrier
+    // (typing/surveillance) should pass a target at least as large as the
+    // collection.
+    const DEFAULT_CANDIDATE_TARGET: u64 = 8000;
+    let candidate_target = candidate_target.unwrap_or(DEFAULT_CANDIDATE_TARGET);
     // When a KmerCache is available, sort by IDF descending (most discriminative first).
     // Otherwise sort by cardinality ascending (rarest first) — same logic as before.
     let mut by_weight: Vec<(u32, f64)> = unitig_colors
@@ -487,7 +505,7 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
 
     let mut candidate_set = RoaringBitmap::new();
     for (uid, _) in &by_weight {
-        if candidate_set.len() >= CANDIDATE_TARGET {
+        if candidate_set.len() >= candidate_target {
             break;
         }
         if let Some(colors) = unitig_colors.get(uid) {
@@ -507,14 +525,52 @@ pub fn containment_rank<C: ColorSource + ?Sized>(
     // window missed the rest of the gene (and, for genes split across a contig
     // boundary, anchored on the wrong fragment). Scale ~1 seed per 16 bp of
     // query so seeds span the full gene, with a 64 floor for short queries.
-    let max_seeds_per_genome: usize = (query.len() / 16).max(64);
+    //
+    // On a READ-derived index the SHAPE of this cap is what breaks, not its
+    // size. `kmer_hits` is ordered by query position, so a bucket that fills
+    // keeps a PREFIX of the gene and drops the rest. That is harmless against
+    // assemblies, where a seed is an anchor and the alignment window spans
+    // min..max over the anchors, so a sparse set still covers the whole gene.
+    // Against reads it is fatal: the reference is assembled by PLACING each
+    // seed's unitig (`direct_align::unitig_local_reference`), so the cap
+    // becomes a cap on how much of the gene can be seen at all. Measured on
+    // CRyPTIC reads, katG kept 138 seeds covering 833 of 2,223 bp and produced
+    // no alignment, while containment reported every query k-mer present --
+    // the graph held the whole gene and the cap hid two thirds of it.
+    //
+    // Removing the cap entirely was the wrong correction and is recorded here
+    // so it is not tried again: one sample spent over an hour on a single
+    // typing run, because each marker then placed thousands of unitigs and the
+    // layout allocates per placed unitig.
+    //
+    // Instead the budget is spent EVENLY. Containment already samples at most
+    // `TARGET_SAMPLES` query positions, so allowing a fixed number of seeds per
+    // sampled position and sizing the per-genome bucket to match means the
+    // bucket can never fill early: every sampled position keeps its share, the
+    // layout spans the whole gene, and the total stays bounded.
+    const SEEDS_PER_POSITION: usize = 8;
+    let max_seeds_per_genome: usize = if reads_derived {
+        TARGET_SAMPLES * SEEDS_PER_POSITION
+    } else {
+        (query.len() / 16).max(64)
+    };
     let mut genome_shared: HashMap<u32, usize> = HashMap::new();
     let mut genome_info: HashMap<u32, f64> = HashMap::new();
     let mut genome_seeds: HashMap<u32, Vec<SeedHit>> = HashMap::new();
 
     // Seeds: every unitig a hit lands on anchors the genomes that carry it.
     for kh in &kmer_hits {
-        for (idx, uid) in kh.unitigs.iter().enumerate() {
+        // Per-position budget, spent on the most SPECIFIC unitigs first. A
+        // seed's `sa_count` is how often it occurs in the database, so the
+        // smallest ones localise the query best; a repeat that lands on
+        // hundreds of unitigs should not spend a whole position's budget.
+        let mut order: Vec<usize> = (0..kh.unitigs.len()).collect();
+        if reads_derived && order.len() > SEEDS_PER_POSITION {
+            order.sort_unstable_by_key(|&i| kh.seeds[i].sa_count);
+            order.truncate(SEEDS_PER_POSITION);
+        }
+        for idx in order {
+            let uid = &kh.unitigs[idx];
             let colors = match unitig_colors.get(uid) {
                 Some(c) => c,
                 None => continue,

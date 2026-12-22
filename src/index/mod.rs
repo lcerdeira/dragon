@@ -36,8 +36,49 @@ pub fn build_index_with_options(
     threads: usize,
     max_ram_bytes: Option<usize>,
 ) -> Result<()> {
+    // Assembly input: every k-mer is real, so min multiplicity 1.
+    build_index_full(
+        genome_dir,
+        output_dir,
+        kmer_size,
+        threads,
+        max_ram_bytes,
+        1,
+        metadata::InputMode::Assembly,
+    )
+}
+
+/// As [`build_index_with_options`], with an explicit minimum k-mer multiplicity
+/// (GGCAT `-s`) and a declared input kind.
+///
+/// `min_abundance` ≥2 filters sequencing-error k-mers, which is what lets a
+/// directory of raw READS be indexed directly — reads → de Bruijn graph →
+/// typing, with no separate assembler. Assembly is not merely optional here but
+/// undesirable for clinical work: it can be done wrong, and its consensus
+/// discards the allele-level detail that a graph keeps.
+///
+/// `input_mode` is recorded in the index metadata and later governs whether
+/// `dragon type` may read a marker's ABSENCE as evidence (see
+/// [`metadata::InputMode`]). Choosing it wrongly is not a performance question —
+/// it decides whether a gene that was never sequenced can be reported as
+/// deleted, and therefore as resistant.
+pub fn build_index_full(
+    genome_dir: &Path,
+    output_dir: &Path,
+    kmer_size: usize,
+    threads: usize,
+    max_ram_bytes: Option<usize>,
+    min_abundance: usize,
+    input_mode: metadata::InputMode,
+) -> Result<()> {
     log::info!("Building Dragon index from {:?}", genome_dir);
-    log::info!("Parameters: k={}, threads={}", kmer_size, threads);
+    log::info!(
+        "Parameters: k={}, threads={}, min-abundance={}, input-mode={}",
+        kmer_size,
+        threads,
+        min_abundance,
+        input_mode.as_str()
+    );
     if let Some(ram) = max_ram_bytes {
         log::info!("Low-memory mode: RAM budget {} GB", ram as f64 / 1_073_741_824.0);
     }
@@ -85,7 +126,7 @@ pub fn build_index_with_options(
     } else {
         // Step 1: Build colored compacted de Bruijn graph
         log::info!("Step 1/5: Building colored compacted de Bruijn graph...");
-        dbg::build_cdbg(genome_dir, output_dir, kmer_size, threads)?
+        dbg::build_cdbg_ab(genome_dir, output_dir, kmer_size, threads, min_abundance)?
     };
 
     let fm_exists = output_dir.join("fm_index.bin").exists();
@@ -118,7 +159,7 @@ pub fn build_index_with_options(
         fm::build_fm_index_with_ram(&unitigs, output_dir, max_ram_bytes)?;
     }
 
-    // Step 5: Build genome path index
+    // Step 5: Build genome path index, then compress it (v2 -> v4 -> v5).
     log::info!("Step 5/5: Building genome path index...");
     paths::build_path_index(genome_dir, &unitigs, output_dir, kmer_size)?;
     paths::compress_path_index(output_dir)?;
@@ -133,7 +174,7 @@ pub fn build_index_with_options(
     spec_index.save(output_dir)?;
 
     // Write metadata
-    metadata::write_metadata(output_dir, &dbg_result, &unitigs)?;
+    metadata::write_metadata_with_mode(output_dir, &dbg_result, &unitigs, input_mode)?;
 
     log::info!("Index construction complete. Output: {:?}", output_dir);
     Ok(())

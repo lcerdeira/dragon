@@ -13,6 +13,7 @@ Dragon aligns query sequences (genes, plasmids, long/short reads, raw nanopore c
 - **Mmap-friendly `paths.bin v2`** — O(1) cold-load, per-genome lazy decoding from a fixed offset table.
 - **Raw nanopore signal search** (`dragon signal-index` / `dragon signal-search`) — pore-model–driven discretisation indexed by the same FM-index machinery, no basecalling required.
 - **ML-weighted seed scoring** — logistic regression over six anchor features; pure Rust inference.
+- **Catalogue-driven resistance & lineage typing** (`dragon type`) — the catalogue's reference allele *is* the query; resistance, lineage and structural calling in one alignment pass, any organism (bacteria and viruses) from a TOML catalogue. See [Typing](user-guide/typing.md).
 - **Surveillance-ready summaries** (`dragon summarize`, `--format summary`) — per-species prevalence + identity tables built into the CLI.
 - **Incremental updates** (`dragon update` / `dragon compact`) — overlay new genomes without a full rebuild.
 - **Variable-length seeds** via FM-index backward search.
@@ -42,6 +43,7 @@ getting-started/tutorial
 
 user-guide/indexing
 user-guide/searching
+user-guide/typing
 user-guide/output-formats
 user-guide/performance-tuning
 ```
@@ -73,6 +75,21 @@ benchmark/reproducing
 
 api/cli
 api/modules
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Design notes
+
+design/typing-and-genotyping
+design/reads-mode-architecture
+design/scaling-limit
+design/typing-validation-data
+design/ethambutol-gap-analysis
+design/BUG-path-reconstruction-similar-genomes
+design/paths-bin-v3
+design/paths-bin-v4-lazy-access
+SESSION-REPORT-2026-12-06
 ```
 
 ## Citation

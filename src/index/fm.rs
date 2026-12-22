@@ -60,6 +60,7 @@ impl DragonFmIndex {
         if pattern.is_empty() || self.text.is_empty() {
             return Vec::new();
         }
+        crate::instrument::index_lookup();
 
         let (lo, hi) = if self.has_eytzinger() {
             (
@@ -78,6 +79,7 @@ impl DragonFmIndex {
         if pattern.is_empty() || self.text.is_empty() {
             return 0;
         }
+        crate::instrument::index_lookup();
         let lo = self.lower_bound(pattern);
         let hi = self.upper_bound(pattern);
         hi - lo

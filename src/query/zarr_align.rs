@@ -141,6 +141,10 @@ pub fn align_query(
         max_seed_freq,
         None,  // no prebuilt KmerCache: a single query against a single store
         false, // within-species; cross-species k-tuning is a `search()` concern
+        None,  // default candidate cap: the Zarr path is not a typing run, where
+               // every carrier of a marker has to be considered
+        // a Zarr store is exported from an assembly-built index
+        false,
     );
     if hits.is_empty() {
         return Ok(Vec::new());
@@ -152,7 +156,9 @@ pub fn align_query(
         max_target_seqs
     };
     let mut records =
-        direct_align_candidates(query, query_name, &hits, &r.path_index, &r.unitigs, cap, align_once);
+        direct_align_candidates(query, query_name, &hits, &r.path_index, &r.unitigs, cap, align_once, None,
+            // a Zarr store is exported from an assembly-built index
+            false);
     // Same post-alignment filters as the binary `dragon search` pipeline.
     let ql = query.len() as f64;
     records.retain(|rec| {

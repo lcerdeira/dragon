@@ -131,6 +131,8 @@ fn search_works_on_v3_migrated_index() {
         parallel_shards: false,
         cross_species: false,
         align_once: false,
+        typing: None,
+        candidate_target: None,
     };
     let results = search(&q_path, &config).expect("search");
     let best = &results[0].alignments[0];

@@ -270,6 +270,18 @@ pub struct SearchConfig {
     /// not genome count). Forces WFA (skips the graph-DP aligner). Default:
     /// false — every candidate is aligned independently.
     pub align_once: bool,
+    /// Resistance/genotype typing catalogue. When set (and `align_once` is on),
+    /// each align-once group whose query is a catalogue marker is typed once
+    /// and the result is attached to every member's PAF record as a `tp:Z:`
+    /// tag. Default: None (no typing). See `crate::typing`.
+    pub typing: Option<crate::typing::TypingContext>,
+    /// Soft cap on the greedy candidate-genome set during containment ranking.
+    /// `None` = library default (8000). The default loses carriers *biased by
+    /// genotype* once a collection exceeds it — the set fills with wild-type
+    /// carriers of a core gene and never reaches genomes carrying a variant
+    /// unitig at the locus. Typing sets this to the collection size so every
+    /// carrier is considered.
+    pub candidate_target: Option<u64>,
 }
 
 impl Default for SearchConfig {
@@ -293,6 +305,8 @@ impl Default for SearchConfig {
             parallel_shards: true,
             cross_species: false,
             align_once: false,
+            typing: None,
+            candidate_target: None,
         }
     }
 }
@@ -311,6 +325,33 @@ pub fn search(
 ) -> Result<Vec<QueryResult>> {
     log::info!("Loading index from {:?}", config.index_dir);
 
+    // Phase timing. Half of a single-core typing run was measured to be serial
+    // (docs/design/scaling-limit.md): speedup tops out at 2.11x however many
+    // cores are given, and which phase accounts for that half was never timed.
+    // These marks are the cheapest way to find out -- one Instant per phase
+    // boundary, logged at info, so a normal run reports where its time went
+    // without a profiler and without a rebuild.
+    let t_start = std::time::Instant::now();
+    macro_rules! phase {
+        ($name:expr, $since:expr) => {{
+            let now = std::time::Instant::now();
+            // Own log target, so phase timing can be read with everything else
+            // quiet: RUST_LOG=warn,phase=info. That matters more than it looks.
+            // Timing these phases under RUST_LOG=info made the run take over
+            // twice as long as the same workload without it, because typing
+            // emits a very large number of info lines and each is a write to
+            // stderr -- the instrument was changing what it measured.
+            log::info!(
+                target: "phase",
+                "[phase] {:<22} {:>8.1} s  (cumulative {:.1} s)",
+                $name,
+                now.duration_since($since).as_secs_f64(),
+                now.duration_since(t_start).as_secs_f64()
+            );
+            now
+        }};
+    }
+
     // Load index components (memory-mapped)
     let fm_index = crate::index::fm::load_fm_index(&config.index_dir)?;
     let color_index = crate::index::color::load_color_index(&config.index_dir)?;
@@ -320,10 +361,16 @@ pub fn search(
         &color_index,
     ).ok();
     let metadata = crate::index::metadata::load_metadata(&config.index_dir)?;
+    // An index built from reads has no genome for its stored paths to
+    // reconstruct, which changes both how many seeds are worth keeping and how
+    // the alignment reference is built. See
+    // `InputMode::path_reconstructs_a_genome`.
+    let reads_derived = !metadata.input_mode.path_reconstructs_a_genome();
 
     // Reconstruct UnitigSet from FM-index text + cumulative lengths
     let unitig_lengths: Vec<u64> = fm_index.cumulative_lengths.lengths().to_vec();
     let unitigs = crate::index::unitig::UnitigSet::from_fm_text(&fm_index.text, &unitig_lengths);
+    let t_mark = phase!("index load", t_start);
 
     // Initialize ML seed scorer (unless disabled)
     let _scorer = if config.no_ml {
@@ -356,6 +403,7 @@ pub fn search(
     // Parse queries
     let queries = crate::io::fasta::read_sequences(query_file)?;
     log::info!("Loaded {} queries", queries.len());
+    let t_mark = phase!("setup + queries", t_mark);
 
     /// Read VmRSS in MB from /proc/self/status. Linux-only; returns None elsewhere.
     fn rss_mb() -> Option<u64> {
@@ -406,6 +454,7 @@ pub fn search(
     } else {
         None
     };
+    let t_mark = phase!("kmer cache", t_mark);
 
     // ── Inner function: process one query against the already-loaded shard ────
     // Extracted so both the parallel and sequential paths share logic.
@@ -440,6 +489,8 @@ pub fn search(
                 config.max_seed_freq,
                 cache_for_k,
                 config.cross_species,
+                config.candidate_target,
+                reads_derived,
             );
 
             if !hits.is_empty() {
@@ -463,6 +514,8 @@ pub fn search(
                         config.max_seed_freq,
                         None, // cache built for primary_k; smaller k needs live lookups
                         config.cross_species,
+                        config.candidate_target,
+                        reads_derived,
                     );
                     if !h.is_empty() {
                         best = h;
@@ -482,6 +535,12 @@ pub fn search(
             &unitigs,
             config.max_target_seqs,
             config.align_once,
+            config.typing.as_ref(),
+            // An index built from reads has no genome to walk: its stored path
+            // is the input file in read order. The aligner must then build its
+            // reference from the unitigs the seeds hit rather than from that
+            // path. Assemblies keep the existing route.
+            reads_derived,
         );
 
         // Stage 5: post-alignment filters
@@ -520,13 +579,49 @@ pub fn search(
         }
     };
 
+    let t_mark = phase!("pre-query setup", t_mark);
+
     // ── Execute: parallel (batch) or sequential ───────────────────────────────
     let results: Vec<QueryResult> = if use_batch {
         use rayon::prelude::*;
         let cache_ref = kmer_cache.as_ref();
+        // Per-query timing, on the same "phase" target. The phase marks showed
+        // that setup is 0.009% of a run and everything else is this loop, so if
+        // part of the work does not parallelise it is in here. The distribution
+        // is what distinguishes the two possibilities: a few very long queries
+        // mean load imbalance, which caps speedup without any serial code,
+        // while a uniform distribution means the limit is inside the per-query
+        // work itself.
         queries
             .par_iter()
-            .map(|q| process_one(q, cache_ref))
+            .map(|q| {
+                // Wall AND processor time, plus operation counts. Wall time
+                // alone is what invalidated an earlier conclusion: summed over
+                // N threads it recovers N x the loop's wall time by
+                // construction, so it cannot be evidence about work. Processor
+                // time distinguishes idle from busy; the operation counts
+                // distinguish busy from stalled, which no timer can.
+                let _ = crate::instrument::take(); // clear anything left over
+                let t = std::time::Instant::now();
+                let c0 = crate::instrument::thread_cpu_time();
+                let r = process_one(q, cache_ref);
+                let cpu = crate::instrument::thread_cpu_time().saturating_sub(c0);
+                let (lookups, colours, aligns, cells) = crate::instrument::take();
+                log::info!(
+                    target: "phase",
+                    "[query] {:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    t.elapsed().as_secs_f64(),
+                    cpu.as_secs_f64(),
+                    lookups,
+                    colours,
+                    aligns,
+                    cells,
+                    q.seq.len(),
+                    r.alignments.len(),
+                    q.name
+                );
+                r
+            })
             .collect()
     } else {
         // Sequential path — supports seed_dump writer
@@ -593,6 +688,13 @@ pub fn search(
     };
 
     log_rss!("after-direct_align");
+    let _ = phase!("query loop", t_mark);
+    log::info!(
+        target: "phase",
+        "[phase] ---- total {:.1} s for {} queries",
+        t_start.elapsed().as_secs_f64(),
+        queries.len()
+    );
     Ok(results)
 }
 
