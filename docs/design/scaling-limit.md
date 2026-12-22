@@ -47,10 +47,20 @@ count, input order and the output path are each eliminated by measurement (jobs
 8216621 and 8236197): four builds that handed GGCAT identical paths, identical
 sorted input and the same thread count produced four distinct `unitigs.fa`, with
 the same 211,007 unitigs, the same 15,734,406 bases and the same 157,244 colour
-subsets in each. The variability is GGCAT 2.0.0's, which exposes no seed, so the
-defensible claim is content reproducibility plus a bounded, measured effect on
-output — and the remedy for a user who needs bit-identical results is to
-distribute the index with a checksum rather than rebuild it.
+subsets in each. The variability is GGCAT 2.0.0's, and job 8248227 now
+locates it positively rather than by elimination: with identical input and an
+identical bucket count (1024/64 in every run, so the bucket hypothesis was wrong
+at its premise), the assembler's bucketing phase emits a different chunk count
+run to run — 3,072 to 3,076 across four runs. Fixing `-b` and `-w` changes
+nothing. So the defensible claim is content reproducibility plus a bounded,
+measured effect on output, and the remedy for a user who needs bit-identical
+results is to distribute the index with a checksum rather than rebuild it.
+
+Those same logs carry an unrelated fact worth more than the reproducibility
+question: **GGCAT is 1% of an index build.** Of 1,148 s for 500 genomes, the
+assembler takes 11 s and Dragon's path index takes 1,119 s (97.5%). Every
+"twenty-minute build" quoted in this document was measuring the path index, and
+its construction time has never been profiled.
 
 ### The curve, on a node with no other jobs
 
@@ -641,7 +651,9 @@ unset — if GGCAT derives the bucket count from memory available at launch, two
 builds minutes apart on a shared node would bucket differently and emit a
 different order and a different subset numbering from the same graph, which is
 the shape of everything measured here. That is a hypothesis with an obvious test
-(fix `-b` and `-w`, build twice) and no evidence yet.
+(fix `-b` and `-w`, build twice) and no evidence yet. (It was tested and it is
+wrong — job 8248227 below, where the bucket count turns out to have been
+identical in every run all along.)
 
 **What follows for the paper.** The reproducibility claim that is defensible is
 the one the measurements support: the index is reproducible in *content* —
@@ -652,6 +664,75 @@ marker-genome pairs, no lineage, speciation or resistance call changed across
 500 genomes). The remedy for a user who needs bit-identical results is to
 distribute the index as an artefact with a checksum rather than to rebuild it,
 which is what a published catalogue index is for anyway.
+
+### The bucket count was never the variable (job 8248227)
+
+The hypothesis above — that GGCAT sizes its buckets from memory available at
+launch, so two builds minutes apart bucket differently — is **wrong, and its
+premise was wrong**. Job 8248227 called GGCAT directly, with the arguments taken
+from a real `dragon index` run rather than guessed (`-k 31 -j 16 --colors -s 1`,
+Dragon's own `input_files.txt` reused verbatim, one output and temp path for all
+arms): twice with nothing added, twice with `-b 10 -w seq-hash`.
+
+| arm | extra | `unitigs.fa` md5 |
+|---|---|---|
+| N1 | none | `c08f35bb…` |
+| N2 | none | `434be84f…` |
+| F1 | `-b 10 -w seq-hash` | `26ef5429…` |
+| F2 | `-b 10 -w seq-hash` | `9250efde…` |
+
+Four distinct checksums. Fixing the bucket count and the hash changes nothing:
+N1 vs N2 and F1 vs F2 are the same picture as every pair before them — 211,007
+unitigs, 15,734,406 bases, 157,244 colour subsets, 11.24% and 11.33% written on
+the opposite strand, six unitigs on a different path, positional agreement
+around 2%.
+
+The logs say why the premise was wrong, and they say something better than the
+elimination. **Every arm reports the same `Buckets count: 1024/64`** — the
+default, the Dragon build and both fixed arms alike. The bucket count never
+varied, so it could not have been the cause. What *does* vary run to run, with
+identical input and an identical bucket count, is the **chunk count**: 3,072,
+3,074, 3,075 and 3,076 across the four arms, and 3,072 in the Dragon build. GGCAT
+also mints a fresh UUID subdirectory under whatever temp path it is given
+(`build_graph_4120cd3e-…`), so a per-run random value exists inside the tool
+regardless of what Dragon passes. The nondeterminism is in the bucketing phase
+itself, which is now a positive observation rather than a leftover candidate,
+and nothing at the call site reaches it.
+
+That closes the question of what Dragon can do about it: nothing, short of
+replacing or patching the assembler. The claim the measurements support is
+unchanged — content-reproducible, not byte-reproducible, with a bounded and
+measured effect on output — and the remedy for bit-identical results is to
+distribute a checksummed index rather than rebuild one.
+
+### Where the index build time actually goes
+
+The same logs answer a question nobody had asked. `dragon index` on these 500
+genomes took **1,148 s**, and GGCAT's share of it is **11 s**:
+
+| phase | duration | share |
+|---|---|---|
+| GGCAT (bucketing + k-mer merge + unitigs) | 11 s | 1.0% |
+| colormap parse, FM-index, k-mer table | 18 s | 1.6% |
+| **path index** | **1,119 s** | **97.5%** |
+| metadata | 11 s | 0.9% |
+
+Timestamps from the build log: graph out at 13:21:07, k-mer table (9,404,196
+distinct canonical 31-mers from 211,007 unitigs) at 13:21:14, path index saved
+at 13:39:53. The four direct GGCAT arms confirm it independently — 10, 11, 10
+and 11 s wall each for the whole assembler.
+
+So the "about twenty minutes per build" in the jobs above was never measuring
+graph construction; it was measuring Dragon's path index, and any work on build
+time belongs there. The compression levers measured earlier for the path
+index were about its *size*; its construction time is 97% of a build and has not
+been profiled at all.
+
+One detail worth recording so it is not misread later: the job printed "input
+list: 499 paths" for a 500-genome directory. That is a counting artefact, not a
+missing genome — `build_with_ggcat` joins the paths with `"\n"` and writes no
+trailing newline, so `wc -l` undercounts by one. The k-mer and unitig totals are
+identical to every earlier build, which is what settles it.
 
 ### Hardware, corrected
 
